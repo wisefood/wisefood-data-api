@@ -17,6 +17,7 @@ from backend.redis import REDIS
 from catalog_access import (
     apply_catalog_visibility_filter,
     can_view_unapproved_catalog,
+    extract_roles,
     is_approved_or_active,
 )
 from exceptions import (
@@ -40,6 +41,11 @@ from entities.artifacts import ARTIFACT
 from entities.guidelines import GUIDELINE
 
 logger = logging.getLogger(__name__)
+
+# Roles permitted to activate a guide that review has not verified. Narrower
+# than PRIVILEGED_CATALOG_ROLES on purpose: an expert curates and requests
+# review, an admin decides something may be used before review concludes.
+ADMIN_ACTIVATION_ROLES = frozenset({"admin"})
 
 
 class Guide(Entity):
@@ -78,16 +84,66 @@ class Guide(Entity):
 
         return guide_dict
 
-    def _ensure_guide_can_be_active(self, guide_dict: Dict[str, Any]) -> None:
+    @staticmethod
+    def _actor_may_activate_unverified(actor: dict | None) -> bool:
+        """Only an admin may put an unverified guide into service."""
+        return bool(extract_roles(actor) & ADMIN_ACTIVATION_ROLES)
+
+    #: The fields whose combination this gate exists to police.
+    _EDITORIAL_STATE_FIELDS = ("status", "review_status", "visibility")
+
+    @classmethod
+    def _editorial_state_unchanged(
+        cls, current: Dict[str, Any] | None, merged: Dict[str, Any]
+    ) -> bool:
+        if not current:
+            return False
+        return all(
+            current.get(field) == merged.get(field)
+            for field in cls._EDITORIAL_STATE_FIELDS
+        )
+
+    def _ensure_guide_can_be_active(
+        self,
+        guide_dict: Dict[str, Any],
+        *,
+        actor: dict | None = None,
+        current: Dict[str, Any] | None = None,
+    ) -> None:
         if guide_dict.get("status") != "active":
             return
 
-        if guide_dict.get("review_status") != "verified":
-            raise ConflictError(
-                "Guide must be verified before it can be published as active."
-            )
+        # Only the transition is gated, never the standing state.
+        #
+        # This runs on the merged result of every PATCH, so re-checking an
+        # unchanged editorial state would re-ask "may this actor activate?" of
+        # whoever edits next. After an admin activated an unverified guide, an
+        # expert fixing its title would be refused for a transition they were
+        # not making — locking every non-admin out of exactly the guides that
+        # had been put into service.
+        if self._editorial_state_unchanged(current, guide_dict):
+            return
 
-        if not guide_dict.get("verifier_user_id"):
+        # Downstream consumers (FoodChat retrieval, enrichment) read `active`,
+        # not `verified`, so review had become a gate on usefulness rather than
+        # on publication: a guide could not be exercised at all until it had
+        # been through a ceremony meant for putting it in front of readers.
+        #
+        # An admin may therefore activate an unverified guide, but only while it
+        # stays out of the public catalog. Public still means reviewed — that
+        # gate is the one this override deliberately does not touch, and
+        # `validate_editorial_state` enforces it independently.
+        internal_admin_activation = (
+            guide_dict.get("visibility") != "public"
+            and self._actor_may_activate_unverified(actor)
+        )
+
+        if guide_dict.get("review_status") != "verified":
+            if not internal_admin_activation:
+                raise ConflictError(
+                    "Guide must be verified before it can be published as active."
+                )
+        elif not guide_dict.get("verifier_user_id"):
             raise ConflictError(
                 "Guide must have a verifier user ID before it can be published as active."
             )
@@ -98,6 +154,12 @@ class Guide(Entity):
             )
             is None
         ):
+            return
+
+        # The same reasoning covers the children: an internal activation whose
+        # guidelines are still unreviewed is exactly the state this override
+        # exists to allow. Publication still requires the whole tree.
+        if internal_admin_activation:
             return
 
         require_public_guidelines = guide_dict.get("visibility") == "public"
@@ -394,7 +456,7 @@ class Guide(Entity):
         )
         validate_editorial_state(guide_dict)
         validate_guide_publication(guide_dict)
-        self._ensure_guide_can_be_active(guide_dict)
+        self._ensure_guide_can_be_active(guide_dict, actor=creator)
         try:
             ELASTIC_CLIENT.index_entity(
                 index_name=self.collection_name, document=guide_dict
@@ -439,7 +501,7 @@ class Guide(Entity):
         )
         validate_editorial_state(merged_guide)
         validate_guide_publication(merged_guide)
-        self._ensure_guide_can_be_active(merged_guide)
+        self._ensure_guide_can_be_active(merged_guide, actor=actor, current=current)
 
         guide_dict = self.upsert_system_fields(update_dict, update=True)
         if "verifier_user_id" in merged_guide:
