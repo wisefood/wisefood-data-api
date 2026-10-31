@@ -68,6 +68,15 @@ class Config:
         self.settings["KEYCLOAK_CLIENT_SECRET"] = os.getenv(
             "KEYCLOAK_CLIENT_SECRET", "secret"
         )
+        # Platform services that may log in through POST /system/mtm. Each one
+        # must still prove its own client secret to Keycloak first.
+        self.settings["MTM_TRUSTED_CLIENTS"] = [
+            client.strip()
+            for client in os.getenv(
+                "MTM_TRUSTED_CLIENTS", "foodchat,foodscholar,recipewrangler,wisefood-api"
+            ).split(",")
+            if client.strip()
+        ]
         self.settings["CACHE_ENABLED"] = (
             os.getenv("CACHE_ENABLED", "false").lower() == "true"
         )
