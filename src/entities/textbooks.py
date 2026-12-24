@@ -372,13 +372,19 @@ class Textbook(Entity):
         except Exception as e:
             raise InternalError(f"Failed to update textbook: {e}")
 
-    def delete(self, urn: str) -> bool:
+    def delete(self, urn: str, actor: dict | None = None) -> bool:
         from entities.textbook_passages import TEXTBOOK_PASSAGE
 
         TEXTBOOK_PASSAGE.delete_for_textbook(urn)
 
         for artifact in ARTIFACT.fetch(parent_urn=urn, include_unapproved=True):
-            ARTIFACT.delete_entity(artifact["id"], reason=f"textbook {urn} deleted")
+            ARTIFACT.delete_entity(
+                artifact["id"],
+                actor=actor,
+                reason=f"textbook {urn} deleted",
+                # The textbook's own delete rules already applied.
+                enforce_parent_rules=False,
+            )
 
         try:
             ELASTIC_CLIENT.delete_entity(index_name=self.collection_name, urn=urn)

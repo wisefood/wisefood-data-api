@@ -117,4 +117,4 @@ def api_patch_textbook(request: Request, urn: str, t: TextbookUpdateSchema):
 )
 @render()
 def api_delete_textbook(request: Request, urn: str):
-    return TEXTBOOK.delete_entity(urn)
+    return TEXTBOOK.delete_entity(urn, actor=kutils.current_user(request))

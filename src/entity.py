@@ -361,16 +361,17 @@ class Entity:
             "Subclasses of the Entity class must implement this method."
         )
 
-    def delete_entity(self, urn: str) -> bool:
+    def delete_entity(self, urn: str, **kwargs) -> bool:
         """
         Delete an entity by its URN or UUID bundler method.
 
         :param urn: The URN or UUID of the entity to delete.
+        :param kwargs: passed to ``delete`` (e.g. ``actor`` where supported).
         :return: True if the entity was deleted, False otherwise.
         """
         identifier = self.get_identifier(urn)
         self.invalidate_cache(identifier)
-        return self.delete(identifier)
+        return self.delete(identifier, **kwargs)
 
     def delete(self, urn: str, purge=False) -> bool:
         """

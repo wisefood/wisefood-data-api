@@ -584,6 +584,15 @@ class ArtifactUpdateSchema(BaseModel):
         default=None, description="Language code (ISO 639-1), e.g., 'en'"
     )
 
+    @field_validator("file_type", mode="before")
+    @classmethod
+    def blank_file_type_is_unset(cls, value):
+        # The console sends its free-text field as typed; an emptied field
+        # means "no change", not an invalid value.
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
 
 ArtifactVersionStatus = Literal["pending", "available", "failed", "deleted", "purged"]
 ArtifactVersionSource = Literal["upload", "import", "url", "migration"]
@@ -2507,6 +2516,12 @@ class TextbookPassageUpdateSchema(BaseModel):
     )
     extractor_name: Optional[NonEmptyStr] = None
     extractor_run_id: Optional[NonEmptyStr] = None
+    # Read-only, set by the catalog: accepted so a client that sends a passage
+    # back whole (wisefood-client's save()) is not refused, and then ignored.
+    artifact_version: Optional[Any] = Field(None, exclude=True)
+    stale: Optional[Any] = Field(None, exclude=True)
+    stale_since: Optional[Any] = Field(None, exclude=True)
+    stale_reason: Optional[Any] = Field(None, exclude=True)
 
     @model_validator(mode="after")
     def validate_offsets(self):

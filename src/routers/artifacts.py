@@ -3,6 +3,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Request, Depends, UploadFile, Form, File, Query, Body
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 from routers.generic import render
 from schemas import (
     ArtifactActivationSchema,
@@ -11,7 +12,7 @@ from schemas import (
 )
 from exceptions import DataError
 from entities.artifacts import ARTIFACT
-from artifact_versioning import SOURCE_UPLOAD, parse_optional_bool
+from artifact_versioning import SOURCE_UPLOAD, FileBody, parse_optional_bool
 from auth import auth
 import logging
 
@@ -21,6 +22,14 @@ router = APIRouter(prefix="/api/v1/artifacts", tags=["Artifact Management Operat
 
 MAX_FILE_SIZE = 1_073_741_824
 CURATORS = ("admin", "expert")
+# Writes are checked with Keycloak as well as locally (as the other routers'
+# writes are, through kutils.current_user), so a revoked session cannot upload,
+# activate or purge until its token expires.
+CURATOR_WRITE = auth(CURATORS, mode="both")
+CURATOR_READ = auth(CURATORS)
+# History pages through ES from+size, which stops at the index's result window.
+MAX_HISTORY_WINDOW = 10_000
+DOWNLOAD_CHUNK = 64 * 1024
 
 
 def _content_disposition(filename: str) -> str:
@@ -44,16 +53,38 @@ def _optional_bool(value: Optional[str], name: str) -> Optional[bool]:
         raise DataError(f"{name} must be true or false.")
 
 
-async def _read_upload(file: UploadFile) -> bytes:
-    file_content = await file.read()
-    file_size = len(file_content)
-    if file_size > MAX_FILE_SIZE:
-        raise DataError(
-            f"File size ({file_size} bytes) exceeds maximum allowed size of 1GB"
-        )
-    if file_size == 0:
+async def _read_upload(file: UploadFile) -> FileBody:
+    """
+    The upload as a stream, never as one bytes object: the multipart parser
+    has already spooled the part to a temporary file, which is hashed in 1 MiB
+    chunks (off the event loop), rewound, and handed to MinIO as is.
+    """
+    try:
+        body = await run_in_threadpool(FileBody.from_file, file.file, max_size=MAX_FILE_SIZE)
+    except ValueError:
+        raise DataError("File size exceeds maximum allowed size of 1GB")
+    if body.size == 0:
         raise DataError("File is empty")
-    return file_content
+    return body
+
+
+def _stream_and_release(response):
+    """Stream a MinIO object and give its connection back to the pool."""
+    try:
+        if hasattr(response, "stream"):
+            yield from response.stream(DOWNLOAD_CHUNK)
+        else:  # pragma: no cover - minio responses always stream()
+            while True:
+                chunk = response.read(DOWNLOAD_CHUNK)
+                if not chunk:
+                    break
+                yield chunk
+    finally:
+        for closer in ("close", "release_conn"):
+            try:
+                getattr(response, closer)()
+            except Exception:
+                pass
 
 
 @router.get(
@@ -92,7 +123,9 @@ def api_download_artifact(
     if meta.get("sha256"):
         headers["X-Artifact-Sha256"] = meta["sha256"]
         headers["ETag"] = f'"{meta["sha256"]}"'
-    return StreamingResponse(response_obj, media_type=content_type, headers=headers)
+    return StreamingResponse(
+        _stream_and_release(response_obj), media_type=content_type, headers=headers
+    )
 
 
 @router.post(
@@ -104,7 +137,7 @@ def api_download_artifact(
 def api_create_artifact(
     request: Request,
     a: ArtifactCreationSchema,
-    principal: dict = Depends(auth(CURATORS)),
+    principal: dict = Depends(CURATOR_WRITE),
 ):
     return ARTIFACT.create_entity(a.model_dump(mode="json"), principal)
 
@@ -149,7 +182,7 @@ async def api_upload_artifact(
     artifact_id: str = Form(None),
     change_note: str = Form(None),
     activate: str = Form(None),
-    principal: dict = Depends(auth(CURATORS)),
+    principal: dict = Depends(CURATOR_WRITE),
 ):
     """
     Upload a file and create an artifact (or a new version of one).
@@ -159,7 +192,8 @@ async def api_upload_artifact(
     file_content = await _read_upload(file)
 
     if artifact_id:
-        result = ARTIFACT.upload_version(
+        result = await run_in_threadpool(
+            ARTIFACT.upload_version,
             artifact_id,
             filename=file.filename,
             content_type=file.content_type,
@@ -172,7 +206,8 @@ async def api_upload_artifact(
         # Same shape as a fresh upload: the artifact.
         return result["artifact"]
 
-    return ARTIFACT.upload(
+    return await run_in_threadpool(
+        ARTIFACT.upload,
         file=file,
         file_content=file_content,
         parent_urn=parent_urn,
@@ -197,7 +232,7 @@ def api_patch_artifact(
     request: Request,
     id: str,
     a: ArtifactUpdateSchema,
-    principal: dict = Depends(auth(CURATORS)),
+    principal: dict = Depends(CURATOR_WRITE),
 ):
     return ARTIFACT.update_metadata(
         id, a.model_dump(mode="json", exclude_unset=True), principal
@@ -217,7 +252,7 @@ def api_delete_artifact(
     request: Request,
     id: str,
     purge: bool = Query(False, description="Also remove every stored file (admin only)"),
-    principal: dict = Depends(auth(CURATORS)),
+    principal: dict = Depends(CURATOR_WRITE),
 ):
     return ARTIFACT.delete_entity(id, actor=principal, purge=purge)
 
@@ -249,10 +284,11 @@ async def api_upload_artifact_version(
     derived_from_version: Optional[int] = Form(None, ge=1),
     derived_from_source: str = Form(None),
     activate: str = Form(None),
-    principal: dict = Depends(auth(CURATORS)),
+    principal: dict = Depends(CURATOR_WRITE),
 ):
     file_content = await _read_upload(file)
-    return ARTIFACT.upload_version(
+    return await run_in_threadpool(
+        ARTIFACT.upload_version,
         id,
         filename=file.filename,
         content_type=file.content_type,
@@ -274,7 +310,7 @@ async def api_upload_artifact_version(
 )
 @render()
 def api_list_artifact_versions(
-    request: Request, id: str, principal: dict = Depends(auth(CURATORS))
+    request: Request, id: str, principal: dict = Depends(CURATOR_READ)
 ):
     return ARTIFACT.list_versions(id, viewer=principal)
 
@@ -285,7 +321,7 @@ def api_list_artifact_versions(
 )
 @render()
 def api_get_artifact_version(
-    request: Request, id: str, version: int, principal: dict = Depends(auth(CURATORS))
+    request: Request, id: str, version: int, principal: dict = Depends(CURATOR_READ)
 ):
     return ARTIFACT.get_version(id, version, viewer=principal)
 
@@ -306,7 +342,7 @@ def api_activate_artifact_version(
     id: str,
     version: int,
     body: Optional[ArtifactActivationSchema] = Body(None),
-    principal: dict = Depends(auth(CURATORS)),
+    principal: dict = Depends(CURATOR_WRITE),
 ):
     return ARTIFACT.activate_version(
         id, version, principal, note=body.note if body else None
@@ -327,7 +363,7 @@ def api_delete_artifact_version(
     id: str,
     version: int,
     purge: bool = Query(False, description="Also remove the stored file (admin only)"),
-    principal: dict = Depends(auth(CURATORS)),
+    principal: dict = Depends(CURATOR_WRITE),
 ):
     return ARTIFACT.delete_version(id, version, principal, purge=purge)
 
@@ -342,9 +378,13 @@ def api_artifact_history(
     request: Request,
     id: str,
     limit: int = Query(50, ge=1, le=500),
-    offset: int = Query(0, ge=0),
-    principal: dict = Depends(auth(CURATORS)),
+    offset: int = Query(0, ge=0, le=MAX_HISTORY_WINDOW),
+    principal: dict = Depends(CURATOR_READ),
 ):
+    if offset + limit > MAX_HISTORY_WINDOW:
+        raise DataError(
+            f"offset + limit must not exceed {MAX_HISTORY_WINDOW}; got {offset + limit}."
+        )
     return ARTIFACT.history(id, viewer=principal, limit=limit, offset=offset)
 
 
@@ -358,6 +398,6 @@ def api_artifact_history(
 )
 @render()
 def api_artifact_derived(
-    request: Request, id: str, principal: dict = Depends(auth(CURATORS))
+    request: Request, id: str, principal: dict = Depends(CURATOR_READ)
 ):
     return ARTIFACT.derived_status(id, viewer=principal)

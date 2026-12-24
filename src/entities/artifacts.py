@@ -13,7 +13,6 @@ from catalog_access import (
 from backend.minio import MINIO_CLIENT, MINIO_PUBLIC_CLIENT
 from pathlib import Path
 from minio.error import S3Error
-from io import BytesIO
 from main import config
 import uuid
 from exceptions import (
@@ -48,6 +47,7 @@ from artifact_versioning import (
     EVENT_VERSION_PURGED,
     EVENT_VERSION_UPLOADED,
     EXCLUDE_DELETED_ARTIFACTS_FILTER,
+    PARENT_DRAFT,
     PARENT_INDEX_BY_TYPE,
     PARENT_PUBLISHED,
     POLICY_NEW_ARTIFACT,
@@ -59,6 +59,7 @@ from artifact_versioning import (
     VERSION_PENDING,
     VERSION_PURGED,
     ActivationRefused,
+    FileBody,
     active_mirror,
     actor_fields,
     build_event,
@@ -66,6 +67,7 @@ from artifact_versioning import (
     check_activation_allowed,
     effective_active_version,
     is_admin,
+    is_pending_stale,
     is_versioned,
     legacy_version_one,
     metadata_changes,
@@ -77,7 +79,6 @@ from artifact_versioning import (
     resolve_upload_activation,
     roles_of,
     s3_url,
-    sha256_hex,
     version_object_name,
 )
 from entities.artifact_versions import ARTIFACT_VERSIONS, StaleWrite
@@ -88,6 +89,13 @@ logger = logging.getLogger(__name__)
 _WRITE_RETRIES = 5
 # How many version numbers an upload tries before giving up on allocation.
 _ALLOCATION_ATTEMPTS = 20
+# Artifact fields shown before/after an activation.
+_SNAPSHOT_FIELDS = (*ACTIVE_MIRROR_FIELDS, "file_url")
+# Shown when an expert tries to attach a new file to a reviewed parent.
+_ADD_HINT = (
+    "Ask an admin, or upload it as a new version of the existing artifact "
+    "for an admin to activate."
+)
 # Bounds on caller-supplied provenance text.
 _MAX_TEXT = 2000
 _MAX_FILENAME = 512
@@ -328,8 +336,18 @@ class Artifact(Entity):
         artifact: Dict[str, Any],
         object_name: str,
     ) -> str:
+        """
+        The title when it reads like a file name, with the extension of the
+        file actually served: after a .docx version replaces a .pdf, a title
+        "guide.pdf" downloads as "guide.docx".
+        """
+        served_ext = Path(
+            artifact.get("original_filename") or object_name.split("/")[-1]
+        ).suffix
         title = artifact.get("title")
         if title and Path(title).suffix:
+            if served_ext and Path(title).suffix.lower() != served_ext.lower():
+                return f"{Path(title).stem}{served_ext}"
             return title
         return artifact.get("original_filename") or object_name.split("/")[-1]
 
@@ -428,7 +446,9 @@ class Artifact(Entity):
     # ------------------------------------------------------------------ #
 
     def _parent_state(self, artifact: Dict[str, Any]) -> Tuple[Optional[str], str]:
-        parent_urn = artifact.get("parent_urn")
+        return self._parent_state_of(artifact.get("parent_urn"))
+
+    def _parent_state_of(self, parent_urn: Optional[str]) -> Tuple[Optional[str], str]:
         ptype = parent_type_of(parent_urn)
         index = PARENT_INDEX_BY_TYPE.get(ptype or "")
         parent = None
@@ -441,6 +461,46 @@ class Artifact(Entity):
         if refused.kind == "conflict":
             return ConflictError(refused.message)
         return AuthorizationError(refused.message)
+
+    def _enforce_served_file_rules(
+        self,
+        parent_urn: Optional[str],
+        principal: Dict[str, Any] | None,
+        *,
+        action: str,
+        hint: str,
+    ) -> None:
+        """
+        The activation rule, applied to the other ways of changing what a
+        parent serves: attaching a new artifact and deleting one. Without it an
+        expert could replace a reviewed or published file by uploading a new
+        artifact and deleting the old one (on a textbook: delete, then upload).
+        Draft parents keep today's behaviour.
+        """
+        if principal is None:
+            return
+        ptype, state = self._parent_state_of(parent_urn)
+        if state == PARENT_DRAFT:
+            return
+        try:
+            check_activation_allowed(
+                ptype, state, roles_of(principal), action=action, hint=hint
+            )
+        except ActivationRefused as refused:
+            raise self._refusal(refused)
+
+    def _serving_fields(self, artifact_id: str, version_doc: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        The artifact fields that follow the active version: the mirrored file
+        fields, and `file_url` — the download route for a stored file, or the
+        external link of a version without one.
+        """
+        fields = active_mirror(version_doc)
+        if parse_s3_url(version_doc.get("file_s3_url")):
+            fields["file_url"] = self._file_url(artifact_id)
+        elif version_doc.get("source_url"):
+            fields["file_url"] = version_doc["source_url"]
+        return fields
 
     def _record(
         self,
@@ -562,6 +622,9 @@ class Artifact(Entity):
         parent_urn = artifact_data.parent_urn if not override else spec["parent_urn"]
         # Check if the parent entity exists, this will throw NotFoundError if not
         Entity.validate_existence(parent_urn)
+        self._enforce_served_file_rules(
+            parent_urn, creator, action="attach a new file to", hint=_ADD_HINT
+        )
         self._ensure_parent_allows_new_artifact(parent_urn)
         # Invalidate parent cache since a new artifact is being added
         self.invalidate_cache(parent_urn)
@@ -618,7 +681,7 @@ class Artifact(Entity):
     def upload(
         self,
         file,  # UploadFile from FastAPI
-        file_content: bytes,
+        file_content,
         parent_urn: str,
         title: Optional[str],
         description: Optional[str],
@@ -633,7 +696,8 @@ class Artifact(Entity):
         that file (active: there is nothing else to serve).
 
         :param file: UploadFile from FastAPI
-        :param file_content: File content as bytes
+        :param file_content: The file: bytes, or a FileBody (stream, size,
+            sha256) so large uploads are never held in memory
         :param parent_urn: URN of the parent entity
         :param title: Optional title (defaults to filename)
         :param description: Optional description
@@ -645,11 +709,15 @@ class Artifact(Entity):
         :raises NotFoundError: If parent entity doesn't exist
         :raises InternalError: If upload or creation fails
         """
-        file_size = len(file_content)
+        body = FileBody.of(file_content)
+        file_size = body.size
         self._validate_file_size(file_size)
 
         # Validate parent exists
         Entity.validate_existence(parent_urn)
+        self._enforce_served_file_rules(
+            parent_urn, creator, action="attach a new file to", hint=_ADD_HINT
+        )
         self._ensure_parent_allows_new_artifact(parent_urn)
 
         if change_note is not None and len(change_note) > _MAX_TEXT:
@@ -665,7 +733,7 @@ class Artifact(Entity):
             filename=filename,
         ) or "bin"
         actor = actor_fields(creator)
-        sha256 = sha256_hex(file_content)
+        sha256 = body.sha256
 
         # Use ROOT client for uploads (has write permissions)
         minio_client = self._get_storage_client()
@@ -677,7 +745,7 @@ class Artifact(Entity):
             minio_client.put_object(
                 bucket_name=self.BUCKET_NAME,
                 object_name=object_name,
-                data=BytesIO(file_content),
+                data=body.rewind().stream,
                 length=file_size,
                 content_type=content_type,
             )
@@ -755,7 +823,7 @@ class Artifact(Entity):
         *,
         filename: Optional[str],
         content_type: Optional[str],
-        file_content: bytes,
+        file_content,
         principal: Dict[str, Any],
         change_note: Optional[str] = None,
         source: str = SOURCE_UPLOAD,
@@ -772,8 +840,10 @@ class Artifact(Entity):
         artifact_versioning.resolve_upload_activation); `activate` overrides
         it within what the caller may do. The number is reserved before the
         object is written, so concurrent uploads never share a key.
+        `file_content` is bytes or a FileBody (never held in memory whole).
         """
-        file_size = len(file_content)
+        body = FileBody.of(file_content)
+        file_size = body.size
         self._validate_file_size(file_size)
         if source not in CALLER_SOURCES:
             raise DataError(
@@ -822,7 +892,7 @@ class Artifact(Entity):
         filename = filename or current.get("original_filename")
         content_type = content_type or "application/octet-stream"
         file_type = self._normalize_file_type(content_type, filename=filename) or "bin"
-        sha256 = sha256_hex(file_content)
+        sha256 = body.sha256
         identical_to = next(
             (
                 int(v["version"])
@@ -869,36 +939,43 @@ class Artifact(Entity):
             minio_client.put_object(
                 bucket_name=self.BUCKET_NAME,
                 object_name=object_name,
-                data=BytesIO(file_content),
+                data=body.rewind().stream,
                 length=file_size,
                 content_type=content_type,
             )
         except Exception as e:
             logger.error("Failed to store version %s of %s: %s", number, artifact_id, e)
-            version_doc["status"] = VERSION_FAILED
-            try:
-                self.versions.save_version(version_doc)
-            except Exception:
-                logger.exception("Could not mark version %s of %s failed", number, artifact_id)
+            self._transition_pending(artifact_id, number, VERSION_FAILED)
             raise InternalError(f"Failed to upload file to storage: {e}")
 
+        # pending -> available only if nothing touched the version meanwhile:
+        # a purge that ran while the object was being written has marked it
+        # purged, and must win — the object just written is removed again.
+        if not self._transition_pending(artifact_id, number, VERSION_AVAILABLE):
+            self._remove_objects([version_doc["file_s3_url"]])
+            raise NotFoundError(
+                f"Artifact {artifact_id} was deleted while version {number} was being uploaded."
+            )
         version_doc["status"] = VERSION_AVAILABLE
-        self.versions.save_version(version_doc)
 
         previous_active = None
         before_mirror: Dict[str, Any] = {}
         updated = None
         for _ in range(_WRITE_RETRIES):
-            doc, seq_no, primary_term = self._read_live(artifact_id)
+            try:
+                doc, seq_no, primary_term = self._read_live(artifact_id)
+            except NotFoundError:
+                self._abandon_upload_of_deleted_artifact(artifact_id, number)
+                raise
             previous_active = doc.get("active_version")
-            before_mirror = {field: doc.get(field) for field in ACTIVE_MIRROR_FIELDS}
+            before_mirror = {field: doc.get(field) for field in _SNAPSHOT_FIELDS}
             updated = {
                 **doc,
                 "latest_version": max(int(doc.get("latest_version") or 0), number),
                 "updated_at": now_iso(),
             }
             if do_activate:
-                updated.update(active_mirror(version_doc))
+                updated.update(self._serving_fields(artifact_id, version_doc))
                 updated["active_version"] = number
             try:
                 self.versions.write_artifact(updated, seq_no, primary_term)
@@ -938,7 +1015,7 @@ class Artifact(Entity):
                 version=number,
                 previous_version=previous_active,
                 before=before_mirror,
-                after=active_mirror(version_doc),
+                after={f: updated.get(f) for f in _SNAPSHOT_FIELDS},
                 details={"policy": policy, "parent_state": state},
             )
             derived = self._refresh_derived(updated)
@@ -952,6 +1029,36 @@ class Artifact(Entity):
             "parent_state": state,
             "derived": derived,
         }
+
+    def _transition_pending(self, artifact_id: str, number: int, status: str) -> bool:
+        """
+        Move a version out of `pending` with a conditional write. False when
+        it is no longer pending (a concurrent purge got there first).
+        """
+        for _ in range(_WRITE_RETRIES):
+            read = self.versions.read_version(artifact_id, number)
+            if read is None:
+                return False
+            doc, seq_no, primary_term = read
+            if doc.get("status") != VERSION_PENDING:
+                return False
+            try:
+                self.versions.write_version({**doc, "status": status}, seq_no, primary_term)
+                return True
+            except StaleWrite:
+                continue
+        return False
+
+    def _abandon_upload_of_deleted_artifact(self, artifact_id: str, number: int) -> None:
+        """
+        The artifact was deleted while a version was being uploaded. A soft
+        delete keeps files, so the version stays; a purge removes everything,
+        including this late arrival.
+        """
+        read = self.versions.read_artifact(artifact_id)
+        if read is None or not read[0].get("purged_at"):
+            return
+        self._purge_version(artifact_id, number, {"actor": None, "actor_sub": None})
 
     def _present_version(
         self, version_doc: Dict[str, Any], artifact: Dict[str, Any], *, stored: bool = True
@@ -970,8 +1077,17 @@ class Artifact(Entity):
         if not stored and not is_versioned(artifact):
             # Not migrated yet: show the one file it has as version 1, without
             # writing anything on a read.
-            return [self._present_version(legacy_version_one(artifact), artifact, stored=False)]
+            return [self._present_version(self._synthesized_v1(artifact), artifact, stored=False)]
         return [self._present_version(v, artifact) for v in stored]
+
+    @staticmethod
+    def _synthesized_v1(artifact: Dict[str, Any]) -> Dict[str, Any]:
+        """Version 1 of an unmigrated artifact, as its own state implies."""
+        version_one = legacy_version_one(artifact)
+        if artifact.get("purged_at"):
+            version_one["status"] = VERSION_PURGED
+            version_one["purged_at"] = artifact.get("purged_at")
+        return version_one
 
     def get_version(
         self, artifact_id: str, version: int, viewer: Dict[str, Any] | None = None
@@ -980,7 +1096,7 @@ class Artifact(Entity):
         stored = self.versions.get_version(artifact_id, version)
         if stored is None:
             if not is_versioned(artifact) and int(version) == 1:
-                return self._present_version(legacy_version_one(artifact), artifact, stored=False)
+                return self._present_version(self._synthesized_v1(artifact), artifact, stored=False)
             raise NotFoundError(f"Version {version} of artifact {artifact_id} not found.")
         return self._present_version(stored, artifact)
 
@@ -1020,15 +1136,15 @@ class Artifact(Entity):
             )
 
         previous = doc.get("active_version")
-        before = {field: doc.get(field) for field in ACTIVE_MIRROR_FIELDS}
-        after = active_mirror(version_doc)
+        before = {field: doc.get(field) for field in _SNAPSHOT_FIELDS}
         updated = {
             **doc,
-            **after,
+            **self._serving_fields(artifact_id, version_doc),
             "active_version": int(version),
             "latest_version": max(int(doc.get("latest_version") or 0), int(version)),
             "updated_at": now_iso(),
         }
+        after = {field: updated.get(field) for field in _SNAPSHOT_FIELDS}
         try:
             self.versions.write_artifact(updated, seq_no, primary_term)
         except StaleWrite:
@@ -1065,57 +1181,147 @@ class Artifact(Entity):
         *,
         purge: bool = False,
     ) -> Dict[str, Any]:
-        """Soft-delete (or, admin only, purge) a version that is not active."""
+        """
+        Soft-delete (or, admin only, purge) a version that is not active.
+
+        Serialized against activation on the artifact document: the version is
+        marked first, then the artifact is written conditionally on the state
+        in which the version was seen inactive. If an activation of this very
+        version won that race, the mark is undone and the delete refused, so
+        `active_version` never points at a deleted or purged version. A purge
+        removes the file only after that write succeeded.
+        """
         if purge and not is_admin(principal):
             raise AuthorizationError("Only an admin may purge a version's file.")
 
-        artifact = self.get(artifact_id, viewer=principal, include_unapproved=True)
-        if effective_active_version(artifact) == int(version):
-            raise ConflictError(
-                f"Version {version} is the active version of artifact {artifact_id}; "
-                "activate another version before deleting it."
-            )
-        version_doc = self.versions.get_version(artifact_id, version)
-        if version_doc is None:
-            raise NotFoundError(f"Version {version} of artifact {artifact_id} not found.")
-
-        status = version_doc.get("status")
-        if status == VERSION_PURGED:
-            raise ConflictError(f"Version {version} has already been purged.")
-        if status == VERSION_PENDING:
-            raise ConflictError(f"Version {version} is still being uploaded.")
-        if status == VERSION_DELETED and not purge:
-            raise ConflictError(f"Version {version} is already deleted.")
-
+        self.get(artifact_id, viewer=principal, include_unapproved=True)
         actor = actor_fields(principal)
-        now = now_iso()
-        if not version_doc.get("deleted_at"):
-            version_doc["deleted_at"] = now
-            version_doc["deleted_by"] = actor["actor"]
+        number = int(version)
+
+        for _ in range(_WRITE_RETRIES):
+            doc, seq_no, primary_term = self._read_live(artifact_id)
+            if effective_active_version(doc) == number:
+                raise ConflictError(
+                    f"Version {number} is the active version of artifact {artifact_id}; "
+                    "activate another version before deleting it."
+                )
+            read = self.versions.read_version(artifact_id, number)
+            if read is None:
+                raise NotFoundError(f"Version {number} of artifact {artifact_id} not found.")
+            version_doc, v_seq, v_term = read
+
+            status = version_doc.get("status")
+            if status == VERSION_PURGED:
+                raise ConflictError(f"Version {number} has already been purged.")
+            if status == VERSION_PENDING and not is_pending_stale(version_doc):
+                raise ConflictError(f"Version {number} is still being uploaded.")
+            if status == VERSION_DELETED and not purge:
+                raise ConflictError(f"Version {number} is already deleted.")
+
+            marked = {
+                **version_doc,
+                "status": VERSION_DELETED,
+                "deleted_at": version_doc.get("deleted_at") or now_iso(),
+                "deleted_by": version_doc.get("deleted_by") or actor["actor"],
+            }
+            try:
+                self.versions.write_version(marked, v_seq, v_term)
+            except StaleWrite:
+                continue  # the version changed under us; look again
+
+            try:
+                self.versions.write_artifact(
+                    {**doc, "updated_at": now_iso()}, seq_no, primary_term
+                )
+            except StaleWrite:
+                # The artifact moved on. If it now serves this version, an
+                # activation won: put the version back and refuse.
+                current = self.versions.read_artifact(artifact_id)
+                if current is not None and effective_active_version(current[0]) == number:
+                    self._restore_version_status(artifact_id, number, status, version_doc)
+                    raise ConflictError(
+                        f"Version {number} was activated while it was being deleted."
+                    )
+                # Unrelated change: the mark stands, commit on the new state.
+                continue
+            break
+        else:
+            raise ConflictError(
+                f"Artifact {artifact_id} kept changing while version {number} was being deleted; retry."
+            )
 
         if purge:
-            self._remove_objects([version_doc.get("file_s3_url")])
-            version_doc["status"] = VERSION_PURGED
-            version_doc["purged_at"] = now
-            version_doc["purged_by"] = actor["actor"]
-            event = EVENT_VERSION_PURGED
+            self._purge_version(artifact_id, number, actor)
+            final_status, event = VERSION_PURGED, EVENT_VERSION_PURGED
         else:
-            version_doc["status"] = VERSION_DELETED
-            event = EVENT_VERSION_DELETED
-        self.versions.save_version(version_doc)
+            final_status, event = VERSION_DELETED, EVENT_VERSION_DELETED
         self._record(
-            artifact,
+            doc,
             event,
             actor,
-            version=int(version),
+            version=number,
             before={"status": status},
-            after={"status": version_doc["status"]},
+            after={"status": final_status},
         )
-        return {
-            "artifact_id": artifact_id,
-            "version": int(version),
-            "status": version_doc["status"],
-        }
+        return {"artifact_id": artifact_id, "version": number, "status": final_status}
+
+    def _restore_version_status(
+        self, artifact_id: str, number: int, status: str, original: Dict[str, Any]
+    ) -> None:
+        for _ in range(_WRITE_RETRIES):
+            read = self.versions.read_version(artifact_id, number)
+            if read is None:
+                return
+            doc, seq_no, primary_term = read
+            try:
+                self.versions.write_version(
+                    {
+                        **doc,
+                        "status": status,
+                        "deleted_at": original.get("deleted_at"),
+                        "deleted_by": original.get("deleted_by"),
+                    },
+                    seq_no,
+                    primary_term,
+                )
+                return
+            except StaleWrite:
+                continue
+
+    def _purge_version(
+        self, artifact_id: str, number: int, actor: Dict[str, Optional[str]]
+    ) -> None:
+        """
+        Remove a version's file and mark it purged. The status write is
+        conditional and the removal repeated on conflict, so an upload that
+        stored its object meanwhile cannot leave a file behind.
+        """
+        for _ in range(_WRITE_RETRIES):
+            read = self.versions.read_version(artifact_id, number)
+            if read is None:
+                return
+            doc, seq_no, primary_term = read
+            self._remove_objects([doc.get("file_s3_url")])
+            if doc.get("status") == VERSION_PURGED:
+                return
+            now = now_iso()
+            try:
+                self.versions.write_version(
+                    {
+                        **doc,
+                        "status": VERSION_PURGED,
+                        "deleted_at": doc.get("deleted_at") or now,
+                        "deleted_by": doc.get("deleted_by") or actor.get("actor"),
+                        "purged_at": now,
+                        "purged_by": actor.get("actor"),
+                    },
+                    seq_no,
+                    primary_term,
+                )
+                return
+            except StaleWrite:
+                continue
+        raise ConflictError(f"Version {number} of artifact {artifact_id} kept changing; retry the purge.")
 
     def history(
         self,
@@ -1495,10 +1701,17 @@ class Artifact(Entity):
         *,
         purge: bool = False,
         reason: Optional[str] = None,
+        enforce_parent_rules: bool = True,
     ):
         identifier = self.get_identifier(urn)
         self.invalidate_cache(identifier)
-        return self.delete(identifier, actor=actor, purge=purge, reason=reason)
+        return self.delete(
+            identifier,
+            actor=actor,
+            purge=purge,
+            reason=reason,
+            enforce_parent_rules=enforce_parent_rules,
+        )
 
     def delete(
         self,
@@ -1507,11 +1720,17 @@ class Artifact(Entity):
         *,
         purge: bool = False,
         reason: Optional[str] = None,
+        enforce_parent_rules: bool = True,
     ) -> Dict[str, Any]:
         """
         Soft-delete an artifact: it disappears from its parent and from every
         read, while its files, versions and history are kept. `purge` (admin)
         also removes every stored file of every version.
+
+        Deleting changes what the parent serves, so it follows the activation
+        rule (admin only on reviewed or active parents, refused on a published
+        guide). A parent's own deletion cascades here with
+        `enforce_parent_rules=False`: the parent's rules already applied.
         """
         if purge and actor is not None and not is_admin(actor):
             raise AuthorizationError("Only an admin may purge an artifact's files.")
@@ -1520,28 +1739,20 @@ class Artifact(Entity):
         parent_urn = artifact.get("parent_urn")
         artifact_id = str(artifact.get("id"))
         who = actor_fields(actor)
+        already_deleted = artifact.get("status") == ARTIFACT_DELETED
+
+        if enforce_parent_rules and not already_deleted:
+            self._enforce_served_file_rules(
+                parent_urn, actor, action="remove a file from", hint="Ask an admin."
+            )
 
         if parent_urn and str(parent_urn).startswith("urn:textbook:"):
             from entities.textbook_passages import TEXTBOOK_PASSAGE
 
             TEXTBOOK_PASSAGE.delete_for_textbook(parent_urn, artifact_id=artifact_id)
 
-        removed = 0
-        if purge:
-            versions = self.versions.list_versions(artifact_id)
-            removed = self._remove_objects(
-                [artifact.get("file_s3_url"), *(v.get("file_s3_url") for v in versions)]
-            )
-            now = now_iso()
-            for version_doc in versions:
-                if version_doc.get("status") == VERSION_PURGED:
-                    continue
-                version_doc["status"] = VERSION_PURGED
-                version_doc["purged_at"] = now
-                version_doc["purged_by"] = who["actor"]
-                version_doc.setdefault("deleted_at", now)
-                self.versions.save_version(version_doc)
-
+        # The artifact is marked first, so an upload that is still running
+        # finds it gone (and, after a purge, removes its own late file).
         updated = None
         for _ in range(_WRITE_RETRIES):
             read = self.versions.read_artifact(artifact_id)
@@ -1556,7 +1767,7 @@ class Artifact(Entity):
                 "updated_at": now_iso(),
             }
             if purge:
-                updated["purged_at"] = now_iso()
+                updated["purged_at"] = doc.get("purged_at") or now_iso()
             try:
                 self.versions.write_artifact(updated, seq_no, primary_term)
                 break
@@ -1565,6 +1776,10 @@ class Artifact(Entity):
                 continue
         if updated is None:
             raise ConflictError(f"Artifact {urn} kept changing while it was being deleted; retry.")
+
+        removed = 0
+        if purge:
+            removed = self._purge_all_versions(updated, who)
 
         self._record(
             updated,
@@ -1585,5 +1800,37 @@ class Artifact(Entity):
             result["objects_removed"] = removed
         return result
 
+    def _purge_all_versions(
+        self, artifact: Dict[str, Any], who: Dict[str, Optional[str]]
+    ) -> int:
+        """
+        Remove every file of the artifact and leave purged tombstones. Lists
+        again after a pass, to catch a version reserved by an upload that
+        started before the artifact was marked deleted.
+        """
+        artifact_id = str(artifact["id"])
+        removed = self._remove_objects([artifact.get("file_s3_url")])
+        if not is_versioned(artifact) and self.versions.get_version(artifact_id, 1) is None:
+            # Never migrated: leave a v1 tombstone so its history says so.
+            tombstone = legacy_version_one(artifact)
+            tombstone.update(
+                status=VERSION_PURGED,
+                deleted_at=artifact.get("deleted_at"),
+                deleted_by=who.get("actor"),
+                purged_at=artifact.get("purged_at"),
+                purged_by=who.get("actor"),
+            )
+            self.versions.reserve_version(tombstone)
+        for _ in range(3):
+            pending = [
+                v for v in self.versions.list_versions(artifact_id)
+                if v.get("status") != VERSION_PURGED
+            ]
+            if not pending:
+                break
+            for version_doc in pending:
+                self._purge_version(artifact_id, int(version_doc["version"]), who)
+                removed += 1 if version_doc.get("file_s3_url") else 0
+        return removed
 
 ARTIFACT = Artifact()

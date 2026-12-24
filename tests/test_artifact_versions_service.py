@@ -172,7 +172,8 @@ class DownloadTests(Base):
         super().setUp()
         # Reviewed guide: readers may see its artifacts; uploads are staged.
         cf.set_parent("guides", self.guide, review_status="verified", verifier_user_id="sub-ada")
-        self.artifact_id = self.upload_v1()["id"]
+        # Attaching a file to a reviewed guide is an admin's call.
+        self.artifact_id = self.upload_v1(principal=ADMIN)["id"]
         self.new_version(self.artifact_id, principal=ADMIN, activate=True)  # v2 active
         self.new_version(self.artifact_id, data=PDF3, principal=EXPERT)  # v3 staged
 

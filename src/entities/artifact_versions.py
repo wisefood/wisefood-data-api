@@ -171,6 +171,44 @@ class ArtifactVersionStore:
             if _status_of(e) != 404:
                 raise
 
+    def read_version(
+        self, artifact_id: str, version: int
+    ) -> Optional[Tuple[Dict[str, Any], int, int]]:
+        """A version with the sequence numbers a conditional write needs."""
+        try:
+            response = self.es.get(
+                index=self.versions_index, id=version_doc_id(artifact_id, version)
+            )
+        except Exception as e:
+            if _status_of(e) == 404:
+                return None
+            raise
+        return (
+            dict(response["_source"]),
+            response["_seq_no"],
+            response["_primary_term"],
+        )
+
+    def write_version(
+        self, document: Dict[str, Any], seq_no: int, primary_term: int
+    ) -> None:
+        """Change a version only if nobody changed it since it was read: a
+        status transition must not overwrite a concurrent purge (or the
+        reverse)."""
+        try:
+            self.es.index(
+                index=self.versions_index,
+                id=document["id"],
+                document=document,
+                if_seq_no=seq_no,
+                if_primary_term=primary_term,
+                refresh=_SMALL_INDEX_REFRESH,
+            )
+        except Exception as e:
+            if _status_of(e) == 409:
+                raise StaleWrite(str(document["id"])) from e
+            raise
+
     def get_version(self, artifact_id: str, version: int) -> Optional[Dict[str, Any]]:
         try:
             response = self.es.get(

@@ -386,6 +386,10 @@ class _Stat:
 class _Body(io.BytesIO):
     """What get_object returns: readable, streamable, releasable."""
 
+    def __init__(self, data: bytes, owner: "FakeMinio" = None):
+        super().__init__(data)
+        self.owner = owner
+
     def stream(self, amt: int = 65536) -> Iterable[bytes]:
         while True:
             chunk = self.read(amt)
@@ -394,7 +398,8 @@ class _Body(io.BytesIO):
             yield chunk
 
     def release_conn(self):
-        pass
+        if self.owner is not None:
+            self.owner.released += 1
 
 
 class FakeMinio:
@@ -402,11 +407,15 @@ class FakeMinio:
         self.objects: Dict[tuple, Dict[str, Any]] = {}
         self.fail_puts = False
         self.puts: List[tuple] = []
+        self.gets = 0
+        self.released = 0
 
     def reset(self):
         self.objects.clear()
         self.fail_puts = False
         self.puts.clear()
+        self.gets = 0
+        self.released = 0
 
     def put_object(self, bucket_name, object_name, data, length, content_type=None, **_):
         if self.fail_puts:
@@ -421,7 +430,8 @@ class FakeMinio:
         found = self.objects.get((bucket_name, object_name))
         if found is None:
             raise _s3_error("NoSuchKey", object_name)
-        return _Body(found["data"])
+        self.gets += 1
+        return _Body(found["data"], self)
 
     def stat_object(self, bucket_name, object_name, **_):
         found = self.objects.get((bucket_name, object_name))

@@ -114,6 +114,11 @@ POLICY_NEW_ARTIFACT = "first_version"
 
 STALE_REASON_VERSION_CHANGED = "artifact_version_changed"
 
+# A version still `pending` this long after its upload began belongs to an
+# upload that died between writing the object and recording it; it may then be
+# deleted or purged like a failed one.
+PENDING_STALE_SECONDS = 30 * 60
+
 
 def now_iso() -> str:
     """Timestamps follow the rest of the service: naive local ISO strings."""
@@ -190,6 +195,69 @@ def parse_s3_url(value: str | None) -> Optional[Tuple[str, str]]:
 
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+class FileBody:
+    """
+    An uploaded file as the entities handle it: a readable stream positioned
+    at its start, its size and its sha256, computed once while reading it in
+    chunks. Uploads never sit in memory as one bytes object: the router hands
+    over the temporary file the multipart parser already spooled to disk.
+    """
+
+    CHUNK = 1024 * 1024
+
+    def __init__(self, stream, size: int, sha256: str):
+        self.stream = stream
+        self.size = int(size)
+        self.sha256 = sha256
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "FileBody":
+        import io
+
+        return cls(io.BytesIO(data), len(data), sha256_hex(data))
+
+    @classmethod
+    def from_file(cls, fileobj, *, max_size: Optional[int] = None) -> "FileBody":
+        """Hash a seekable file in chunks, then rewind it for the upload."""
+        fileobj.seek(0)
+        digest = hashlib.sha256()
+        size = 0
+        while True:
+            chunk = fileobj.read(cls.CHUNK)
+            if not chunk:
+                break
+            size += len(chunk)
+            if max_size is not None and size > max_size:
+                raise ValueError(f"File exceeds {max_size} bytes.")
+            digest.update(chunk)
+        fileobj.seek(0)
+        return cls(fileobj, size, digest.hexdigest())
+
+    @classmethod
+    def of(cls, content) -> "FileBody":
+        return content if isinstance(content, FileBody) else cls.from_bytes(content)
+
+    def rewind(self) -> "FileBody":
+        self.stream.seek(0)
+        return self
+
+
+def is_pending_stale(version_doc: Mapping[str, Any], now: Optional[datetime] = None) -> bool:
+    """A pending version whose upload began more than PENDING_STALE_SECONDS ago."""
+    if version_doc.get("status") != VERSION_PENDING:
+        return False
+    started = version_doc.get("uploaded_at")
+    if not started:
+        return True
+    try:
+        began = datetime.fromisoformat(str(started))
+    except ValueError:
+        return True
+    if now is None:
+        now = datetime.now(began.tzinfo)
+    return (now - began).total_seconds() > PENDING_STALE_SECONDS
 
 
 def sha256_stream(chunks: Iterable[bytes]) -> Tuple[str, int]:
@@ -282,33 +350,39 @@ class ActivationRefused(Exception):
 
 
 def check_activation_allowed(
-    parent_type: Optional[str], state: str, roles: Iterable[str]
+    parent_type: Optional[str],
+    state: str,
+    roles: Iterable[str],
+    *,
+    action: str = "change the active file of",
+    hint: str = "The version is stored; ask an admin to activate it.",
 ) -> None:
     """
-    Raise ActivationRefused unless these roles may change the active file.
+    Raise ActivationRefused unless these roles may change the file a parent
+    serves.
 
     Mirrors the guide rules: a published guide cannot be modified by anyone
     until it is unpublished, and only an admin may put unreviewed content into
     service (ADMIN_ACTIVATION_ROLES in entities/guides.py). A new file is
-    unreviewed content.
+    unreviewed content. The same check guards every way of changing what a
+    parent serves — activating a version, attaching a new artifact, deleting
+    one — or an expert could replace a reviewed file in two calls.
     """
     roles = {str(role).lower() for role in roles}
     label = parent_type or "parent"
     if state == PARENT_PUBLISHED:
         raise ActivationRefused(
             "conflict",
-            "Published guides cannot be modified. Unpublish the guide first, "
-            "then activate the version.",
+            "Published guides cannot be modified. Unpublish the guide first.",
         )
     if state == PARENT_LIVE and ADMIN_ROLE not in roles:
         raise ActivationRefused(
             "forbidden",
-            f"Only an admin may change the active file of a reviewed or active "
-            f"{label}. The version is stored; ask an admin to activate it.",
+            f"Only an admin may {action} a reviewed or active {label}. {hint}".strip(),
         )
     if not roles & CURATOR_ROLES:
         raise ActivationRefused(
-            "forbidden", "Only an admin or an expert may activate a version."
+            "forbidden", f"Only an admin or an expert may {action} a {label}."
         )
 
 
@@ -329,7 +403,12 @@ def resolve_upload_activation(
     if requested is False:
         return False, POLICY_STAGED_REQUESTED
     if requested is True:
-        check_activation_allowed(parent_type, state, roles)
+        check_activation_allowed(
+            parent_type,
+            state,
+            roles,
+            hint="Upload it without activate=true and ask an admin to activate it.",
+        )
         return True, POLICY_EXPLICIT
     if state == PARENT_DRAFT:
         return True, POLICY_AUTO
@@ -552,6 +631,9 @@ def plan_artifact_migration(
         version_doc = legacy_version_one(
             artifact, sha256=sha, file_size=size, content_type=ctype
         )
+        if "object_missing" in warnings:
+            # Recorded on the version itself, not only in a run summary.
+            version_doc["change_note"] = "Stored object was missing at migration."
         v1 = version_doc
     else:
         v1 = dict(existing_v1)

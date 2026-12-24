@@ -19,10 +19,17 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import auth
+import kutils
 from routers import artifacts as artifact_routes
 from routers.generic import install_error_handler
 
-PRINCIPALS = {"admin-token": ADMIN, "expert-token": EXPERT, "reader-token": READER}
+PRINCIPALS = {
+    "admin-token": ADMIN,
+    "expert-token": EXPERT,
+    "reader-token": READER,
+    # Signed and unexpired, but its session was revoked in Keycloak.
+    "revoked-admin-token": ADMIN,
+}
 
 
 async def _verify(token):
@@ -31,6 +38,14 @@ async def _verify(token):
 
         raise AuthenticationError(detail="bad token")
     return PRINCIPALS[token]
+
+
+def _introspect(token):
+    from exceptions import AuthenticationError
+
+    if token not in PRINCIPALS or token.startswith("revoked"):
+        raise AuthenticationError(detail="Token is invalid or expired")
+    return {"active": True, **PRINCIPALS[token]}
 
 
 def _app() -> FastAPI:
@@ -48,14 +63,19 @@ class ArtifactApiTests(unittest.TestCase):
     def setUp(self):
         cf.reset()
         self.guide = cf.seed_guide(review_status="verified", verifier_user_id="sub-ada")
-        patcher = mock.patch.object(auth, "api_verify_token", _verify)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for patcher in (
+            mock.patch.object(auth, "api_verify_token", _verify),
+            mock.patch.object(kutils, "introspect_token", _introspect),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        auth._INTROSPECT_CACHE.clear()
         self.client = TestClient(_app())
 
+        # The guide is reviewed: attaching a file to it is an admin's call.
         response = self.client.post(
             "/api/v1/artifacts/upload",
-            headers=h("expert-token"),
+            headers=h("admin-token"),
             data={"parent_urn": self.guide, "title": "Οδηγός διατροφής.pdf"},
             files={"file": ("odigos.pdf", b"%PDF first", "application/pdf")},
         )
@@ -198,8 +218,13 @@ class ArtifactApiTests(unittest.TestCase):
             f"/api/v1/artifacts/{self.artifact_id}?purge=true", headers=h("expert-token")
         )
         self.assertEqual(purge.status_code, 403)
-        deleted = self.client.delete(
+        # The guide is reviewed: removing its file is an admin's call too.
+        refused = self.client.delete(
             f"/api/v1/artifacts/{self.artifact_id}", headers=h("expert-token")
+        )
+        self.assertEqual(refused.status_code, 403)
+        deleted = self.client.delete(
+            f"/api/v1/artifacts/{self.artifact_id}", headers=h("admin-token")
         )
         self.assertEqual(deleted.status_code, 200, deleted.text)
         self.assertEqual(

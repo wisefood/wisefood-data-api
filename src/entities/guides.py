@@ -517,7 +517,7 @@ class Guide(Entity):
         if "region" in update_dict:
             GUIDELINE.sync_parent_metadata(urn)
 
-    def delete(self, urn: str) -> bool:
+    def delete(self, urn: str, actor: dict | None = None) -> bool:
         current = self.get(urn, include_unapproved=True)
         self._ensure_not_published_for_mutation(current)
 
@@ -526,7 +526,13 @@ class Guide(Entity):
         for artifact in ARTIFACT.fetch(
             parent_urn=urn, include_unapproved=True
         ):
-            ARTIFACT.delete_entity(artifact["id"], reason=f"guide {urn} deleted")
+            ARTIFACT.delete_entity(
+                artifact["id"],
+                actor=actor,
+                reason=f"guide {urn} deleted",
+                # The guide's own delete rules already applied.
+                enforce_parent_rules=False,
+            )
 
         try:
             ELASTIC_CLIENT.delete_entity(index_name=self.collection_name, urn=urn)
