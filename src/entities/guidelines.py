@@ -26,6 +26,7 @@ from catalog_access import (
 )
 from entity import DependentEntity
 from embedding_policy import embedding_is_stale
+from artifact_versioning import stamp_source_ref_versions
 from entities.artifacts import ARTIFACT
 from exceptions import ConflictError, DataError, InternalError, NotFoundError
 from schemas import (
@@ -329,29 +330,47 @@ class Guideline(DependentEntity):
 
         return hydrated
 
+    def _guide_artifact_versions(self, guide_urn: str) -> Dict[str, Dict[str, Any]]:
+        """The guide's artifacts as id -> {active_version, latest_version}, one lookup."""
+        artifacts = ARTIFACT.fetch(parent_urn=guide_urn, include_unapproved=True)
+        return ARTIFACT.active_versions_for(artifacts)
+
     def _guide_artifact_ids(self, guide_urn: str) -> set:
         """The artifact IDs attached to a guide, as one lookup."""
-        artifacts = ARTIFACT.fetch(parent_urn=guide_urn, include_unapproved=True)
-        return {str(artifact["id"]) for artifact in artifacts}
+        return set(self._guide_artifact_versions(guide_urn))
 
     def _normalize_source_refs(
         self,
         guide_urn: str,
         source_refs: List[Dict[str, Any]],
-        artifact_ids: Optional[set] = None,
+        artifact_ids: Optional[Any] = None,
+        *,
+        carried: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Validate page references against the guide's artifacts.
+        Validate page references against the guide's artifacts and pin each to
+        the artifact version its pages refer to.
 
         ``artifact_ids`` lets a bulk caller resolve the guide's artifacts once
         and reuse them; resolving per item turned a 1000-rule import into 1000
-        extra searches.
+        extra searches. It is the mapping from ``_guide_artifact_versions``
+        (a plain set of ids is still accepted, and then pins nothing new).
+
+        ``carried`` are the refs already stored on the guideline: a ref that
+        matches one of them keeps its stored version, so a client that does not
+        send ``artifact_version`` back cannot re-pin old page numbers to a newer
+        file. New refs cite the active version.
         """
         if not source_refs:
             return []
 
         if artifact_ids is None:
-            artifact_ids = self._guide_artifact_ids(guide_urn)
+            artifact_ids = self._guide_artifact_versions(guide_urn)
+        if isinstance(artifact_ids, dict):
+            versions = artifact_ids
+        else:
+            versions = {str(a): {} for a in artifact_ids}
+        artifact_ids = set(versions)
         if not artifact_ids:
             raise DataError(
                 "source_refs require at least one artifact attached to the parent guide."
@@ -380,7 +399,15 @@ class Guideline(DependentEntity):
 
             normalized_refs.append(ref_dict)
 
-        return normalized_refs
+        try:
+            return stamp_source_ref_versions(
+                normalized_refs,
+                active_versions={k: v.get("active_version") for k, v in versions.items()},
+                latest_versions={k: v.get("latest_version") for k, v in versions.items()},
+                carried=carried,
+            )
+        except ValueError as e:
+            raise DataError(str(e))
 
     def create(self, spec, creator: dict) -> str:
         spec = self._apply_creation_defaults(spec)
@@ -449,7 +476,9 @@ class Guideline(DependentEntity):
         merged["guide_urn"] = current["guide_urn"]
         merged["guide_region"] = guide.get("region")
         merged["source_refs"] = self._normalize_source_refs(
-            current["guide_urn"], merged.get("source_refs", [])
+            current["guide_urn"],
+            merged.get("source_refs", []),
+            carried=current.get("source_refs") or [],
         )
         merged = self._apply_verifier_metadata(
             merged,
@@ -525,7 +554,7 @@ class Guideline(DependentEntity):
         # Resolved once for the whole batch. Both of these were previously
         # recomputed per item, which made a 1000-rule import issue 1000 extra
         # searches for the guide's artifacts and 1000 extra gets for the guide.
-        artifact_ids = self._guide_artifact_ids(guide_urn)
+        artifact_ids = self._guide_artifact_versions(guide_urn)
         guide_title = guide.get("title") or guide.get("short_title")
 
         documents: List[Dict[str, Any]] = []

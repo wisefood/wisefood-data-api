@@ -132,9 +132,17 @@ api.add_middleware(
     CORSMiddleware,
     allow_origins=origins,            # list of allowed origins (or ["*"] for any origin)
     allow_credentials=True,           # set True if you send cookies / Authorization headers
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],              # or list specific headers
-    expose_headers=["Content-Length", "X-Request-Id"],
+    # The artifact download names the version it served and its checksum.
+    expose_headers=[
+        "Content-Length",
+        "X-Request-Id",
+        "Content-Disposition",
+        "ETag",
+        "X-Artifact-Version",
+        "X-Artifact-Sha256",
+    ],
 )
 
 # Adopt the caller's X-Request-Id (or mint one). Added last, so it sits

@@ -1,16 +1,59 @@
-from fastapi import APIRouter, Request, Depends, UploadFile, Form, File
+from typing import Optional
+from urllib.parse import quote
+
+from fastapi import APIRouter, Request, Depends, UploadFile, Form, File, Query, Body
 from fastapi.responses import StreamingResponse
 from routers.generic import render
-from schemas import ArtifactCreationSchema, ArtifactUpdateSchema
-import kutils
+from schemas import (
+    ArtifactActivationSchema,
+    ArtifactCreationSchema,
+    ArtifactUpdateSchema,
+)
 from exceptions import DataError
 from entities.artifacts import ARTIFACT
+from artifact_versioning import SOURCE_UPLOAD, parse_optional_bool
 from auth import auth
 import logging
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/artifacts", tags=["Artifact Management Operations"])
+
+MAX_FILE_SIZE = 1_073_741_824
+CURATORS = ("admin", "expert")
+
+
+def _content_disposition(filename: str) -> str:
+    """
+    attachment header that survives any file name.
+
+    Starlette encodes headers as Latin-1, so a Greek title used to fail the
+    whole download with a 500. RFC 6266: an ASCII fallback plus the exact name
+    percent-encoded in `filename*`.
+    """
+    fallback = "".join(
+        ch if 32 <= ord(ch) < 127 and ch not in '"\\' else "_" for ch in filename
+    ).strip() or "download"
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
+
+
+def _optional_bool(value: Optional[str], name: str) -> Optional[bool]:
+    try:
+        return parse_optional_bool(value)
+    except ValueError:
+        raise DataError(f"{name} must be true or false.")
+
+
+async def _read_upload(file: UploadFile) -> bytes:
+    file_content = await file.read()
+    file_size = len(file_content)
+    if file_size > MAX_FILE_SIZE:
+        raise DataError(
+            f"File size ({file_size} bytes) exceeds maximum allowed size of 1GB"
+        )
+    if file_size == 0:
+        raise DataError("File is empty")
+    return file_content
 
 
 @router.get(
@@ -26,48 +69,74 @@ def api_get_artifact(request: Request, id: str, viewer: dict = Depends(auth())):
 @router.get(
     "/{id}/download",
     summary="Download artifact",
-    description="Download the file associated with a specific artifact by its ID.",
+    description=(
+        "Download the file of an artifact: its active version, or `version=n`. "
+        "Non-active versions are served to admins and experts only. The response "
+        "names the version served in `X-Artifact-Version` and its checksum in "
+        "`X-Artifact-Sha256` / `ETag`."
+    ),
 )
-def api_download_artifact(request: Request, id: str, viewer: dict = Depends(auth())):
-    response_obj, filename, content_type = ARTIFACT.download(id, viewer=viewer)
-    
-    return StreamingResponse(
-        response_obj,
-        media_type=content_type,
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}"'
-        }
+def api_download_artifact(
+    request: Request,
+    id: str,
+    version: Optional[int] = Query(None, ge=1, description="Version to download (default: active)"),
+    viewer: dict = Depends(auth()),
+):
+    response_obj, filename, content_type, meta = ARTIFACT.download_with_meta(
+        id, viewer=viewer, version=version
     )
+
+    headers = {"Content-Disposition": _content_disposition(filename)}
+    if meta.get("version") is not None:
+        headers["X-Artifact-Version"] = str(meta["version"])
+    if meta.get("sha256"):
+        headers["X-Artifact-Sha256"] = meta["sha256"]
+        headers["ETag"] = f'"{meta["sha256"]}"'
+    return StreamingResponse(response_obj, media_type=content_type, headers=headers)
 
 
 @router.post(
     "",
-    dependencies=[Depends(auth(("admin", "expert")))],
     summary="Create a new artifact",
     description="Create a new artifact in the system using the provided data.",
 )
 @render()
-def api_create_artifact(request: Request, a: ArtifactCreationSchema):
-    return ARTIFACT.create_entity(
-        a.model_dump(mode="json"), kutils.current_user(request)
-    )
+def api_create_artifact(
+    request: Request,
+    a: ArtifactCreationSchema,
+    principal: dict = Depends(auth(CURATORS)),
+):
+    return ARTIFACT.create_entity(a.model_dump(mode="json"), principal)
 
 
 @router.get(
     "/{id}/presign",
     summary="Get presigned artifact URL",
-    description="Generate a temporary presigned download URL when the artifact points to an S3 object.",
+    description=(
+        "Generate a temporary presigned download URL for the artifact's active "
+        "version, or `version=n` (admins and experts only for non-active versions)."
+    ),
 )
 @render()
-def api_presign_artifact(request: Request, id: str, viewer: dict = Depends(auth())):
-    return ARTIFACT.presign(id, viewer=viewer)
+def api_presign_artifact(
+    request: Request,
+    id: str,
+    version: Optional[int] = Query(None, ge=1, description="Version to presign (default: active)"),
+    viewer: dict = Depends(auth()),
+):
+    return ARTIFACT.presign(id, viewer=viewer, version=version)
 
 
 @router.post(
     "/upload",
-    dependencies=[Depends(auth(("admin", "expert")))],
     summary="Upload a file and create an artifact",
-    description="Upload a file to the system and create an associated artifact. Maximum file size is 1GB.",
+    description=(
+        "Upload a file and create an artifact whose version 1 is that file. "
+        "With `artifact_id`, upload a new version of that artifact instead "
+        "(it becomes active automatically on draft parents; on reviewed or "
+        "active parents it is staged for an admin to activate — pass "
+        "`activate=true|false` to choose). Maximum file size is 1GB."
+    ),
 )
 @render()
 async def api_upload_artifact(
@@ -77,27 +146,32 @@ async def api_upload_artifact(
     title: str = Form(None),
     description: str = Form(None),
     language: str = Form(None),
+    artifact_id: str = Form(None),
+    change_note: str = Form(None),
+    activate: str = Form(None),
+    principal: dict = Depends(auth(CURATORS)),
 ):
     """
-    Upload a file and create an artifact.
+    Upload a file and create an artifact (or a new version of one).
 
     Max file size: 1GB
     """
-    MAX_FILE_SIZE = 1_073_741_824
+    file_content = await _read_upload(file)
 
-    # Read file content
-    file_content = await file.read()
-    file_size = len(file_content)
-
-    if file_size > MAX_FILE_SIZE:
-        raise DataError(
-            f"File size ({file_size} bytes) exceeds maximum allowed size of 1GB"
+    if artifact_id:
+        result = ARTIFACT.upload_version(
+            artifact_id,
+            filename=file.filename,
+            content_type=file.content_type,
+            file_content=file_content,
+            principal=principal,
+            change_note=change_note,
+            activate=_optional_bool(activate, "activate"),
+            expected_parent_urn=parent_urn,
         )
+        # Same shape as a fresh upload: the artifact.
+        return result["artifact"]
 
-    if file_size == 0:
-        raise DataError("File is empty")
-
-    # Upload to MinIO and create artifact
     return ARTIFACT.upload(
         file=file,
         file_content=file_content,
@@ -105,28 +179,185 @@ async def api_upload_artifact(
         title=title,
         description=description,
         language=language,
-        creator=kutils.current_user(request),
-        token=kutils.current_token(request),
+        creator=principal,
+        change_note=change_note,
     )
 
 
 @router.patch(
     "/{id}",
-    dependencies=[Depends(auth(("admin", "expert")))],
     summary="Update artifact details",
-    description="Update the details of an existing artifact by its ID.",
+    description=(
+        "Update an artifact's title, description or language. Never creates a "
+        "file version (upload one for that); the change is recorded in history."
+    ),
 )
 @render()
-def api_patch_artifact(request: Request, id: str, a: ArtifactUpdateSchema):
-    return
+def api_patch_artifact(
+    request: Request,
+    id: str,
+    a: ArtifactUpdateSchema,
+    principal: dict = Depends(auth(CURATORS)),
+):
+    return ARTIFACT.update_metadata(
+        id, a.model_dump(mode="json", exclude_unset=True), principal
+    )
 
 
 @router.delete(
     "/{id}",
-    dependencies=[Depends(auth(("admin", "expert")))],
     summary="Delete an artifact",
-    description="Delete an artifact from the system by its ID.",
+    description=(
+        "Soft-delete an artifact: it disappears from its parent, its files and "
+        "history are kept. `purge=true` (admin) also removes every stored file."
+    ),
 )
 @render()
-def api_delete_artifact(request: Request, id: str):
-    return ARTIFACT.delete_entity(id)
+def api_delete_artifact(
+    request: Request,
+    id: str,
+    purge: bool = Query(False, description="Also remove every stored file (admin only)"),
+    principal: dict = Depends(auth(CURATORS)),
+):
+    return ARTIFACT.delete_entity(id, actor=principal, purge=purge)
+
+
+# --------------------------------------------------------------------------- #
+# Versions and history
+# --------------------------------------------------------------------------- #
+
+
+@router.post(
+    "/{id}/versions",
+    summary="Upload a new version of an artifact",
+    description=(
+        "Store a new immutable version of the artifact's file with its provenance. "
+        "It becomes active automatically when the parent is a draft; on reviewed or "
+        "active parents it is staged (an admin activates it), and on a published "
+        "guide it is staged until the guide is unpublished. `activate=true|false` "
+        "overrides within what the caller may do."
+    ),
+)
+@render()
+async def api_upload_artifact_version(
+    request: Request,
+    id: str,
+    file: UploadFile = File(...),
+    change_note: str = Form(None),
+    source: str = Form(SOURCE_UPLOAD),
+    source_url: str = Form(None),
+    derived_from_version: Optional[int] = Form(None, ge=1),
+    derived_from_source: str = Form(None),
+    activate: str = Form(None),
+    principal: dict = Depends(auth(CURATORS)),
+):
+    file_content = await _read_upload(file)
+    return ARTIFACT.upload_version(
+        id,
+        filename=file.filename,
+        content_type=file.content_type,
+        file_content=file_content,
+        principal=principal,
+        change_note=change_note,
+        source=source or SOURCE_UPLOAD,
+        source_url=source_url,
+        derived_from_version=derived_from_version,
+        derived_from_source=derived_from_source,
+        activate=_optional_bool(activate, "activate"),
+    )
+
+
+@router.get(
+    "/{id}/versions",
+    summary="List an artifact's versions",
+    description="Every version with its provenance, oldest first, including deleted and purged ones.",
+)
+@render()
+def api_list_artifact_versions(
+    request: Request, id: str, principal: dict = Depends(auth(CURATORS))
+):
+    return ARTIFACT.list_versions(id, viewer=principal)
+
+
+@router.get(
+    "/{id}/versions/{version}",
+    summary="Get one version of an artifact",
+)
+@render()
+def api_get_artifact_version(
+    request: Request, id: str, version: int, principal: dict = Depends(auth(CURATORS))
+):
+    return ARTIFACT.get_version(id, version, viewer=principal)
+
+
+@router.post(
+    "/{id}/versions/{version}/activate",
+    summary="Make a version the active one",
+    description=(
+        "Promote or roll back. Admin or expert on draft parents; admin only on "
+        "reviewed or active parents; refused on a published guide (unpublish it "
+        "first). Returns what the change means for derived data (passages, "
+        "guideline page refs)."
+    ),
+)
+@render()
+def api_activate_artifact_version(
+    request: Request,
+    id: str,
+    version: int,
+    body: Optional[ArtifactActivationSchema] = Body(None),
+    principal: dict = Depends(auth(CURATORS)),
+):
+    return ARTIFACT.activate_version(
+        id, version, principal, note=body.note if body else None
+    )
+
+
+@router.delete(
+    "/{id}/versions/{version}",
+    summary="Delete a version",
+    description=(
+        "Soft-delete a version that is not active (its file is kept). "
+        "`purge=true` (admin) also removes the file."
+    ),
+)
+@render()
+def api_delete_artifact_version(
+    request: Request,
+    id: str,
+    version: int,
+    purge: bool = Query(False, description="Also remove the stored file (admin only)"),
+    principal: dict = Depends(auth(CURATORS)),
+):
+    return ARTIFACT.delete_version(id, version, principal, purge=purge)
+
+
+@router.get(
+    "/{id}/history",
+    summary="An artifact's history",
+    description="Every change to the artifact, newest first; readable after deletion.",
+)
+@render()
+def api_artifact_history(
+    request: Request,
+    id: str,
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    principal: dict = Depends(auth(CURATORS)),
+):
+    return ARTIFACT.history(id, viewer=principal, limit=limit, offset=offset)
+
+
+@router.get(
+    "/{id}/derived",
+    summary="Derived data against the active version",
+    description=(
+        "Textbook passages and guideline page references of this artifact, and "
+        "how many were cut from a version other than the active one."
+    ),
+)
+@render()
+def api_artifact_derived(
+    request: Request, id: str, principal: dict = Depends(auth(CURATORS))
+):
+    return ARTIFACT.derived_status(id, viewer=principal)

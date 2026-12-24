@@ -17,6 +17,7 @@ from entity import DependentEntity
 from entities.artifacts import ARTIFACT
 from exceptions import DataError, InternalError, NotAllowedError, NotFoundError
 from main import config
+from artifact_versioning import STALE_REASON_VERSION_CHANGED, now_iso
 from schemas import (
     SearchSchema,
     TextbookPassageBulkReplaceSchema,
@@ -115,20 +116,37 @@ class TextbookPassage(DependentEntity):
             "Textbook passages do not support global search. Use by-textbook endpoints."
         )
 
-    def _validate_artifact_belongs_to_textbook(
+    def _artifact_of_textbook(
         self, textbook_urn: str, artifact_id: str
-    ) -> None:
+    ) -> Dict[str, Any]:
         artifacts = ARTIFACT.fetch(parent_urn=textbook_urn, include_unapproved=True)
         if not artifacts:
             raise DataError(
                 f"Textbook {textbook_urn} has no artifacts attached. "
                 "Attach an artifact before creating or replacing passages."
             )
-        artifact_ids = {str(artifact["id"]) for artifact in artifacts}
-        if str(artifact_id) not in artifact_ids:
-            raise DataError(
-                f"Artifact {artifact_id} is not attached to textbook {textbook_urn}."
-            )
+        for artifact in artifacts:
+            if str(artifact["id"]) == str(artifact_id):
+                return artifact
+        raise DataError(
+            f"Artifact {artifact_id} is not attached to textbook {textbook_urn}."
+        )
+
+    def _validate_artifact_belongs_to_textbook(
+        self, textbook_urn: str, artifact_id: str
+    ) -> None:
+        self._artifact_of_textbook(textbook_urn, artifact_id)
+
+    @staticmethod
+    def _version_fields(version: int, stale: bool) -> Dict[str, Any]:
+        """Which artifact version a passage was cut from, and whether that is
+        still the active one (see docs/artifact-versioning.md)."""
+        return {
+            "artifact_version": int(version),
+            "stale": bool(stale),
+            "stale_since": now_iso() if stale else None,
+            "stale_reason": STALE_REASON_VERSION_CHANGED if stale else None,
+        }
 
     def _next_sequence_no(self, textbook_urn: str, artifact_id: str) -> int:
         qspec = SearchSchema.model_validate(
@@ -206,9 +224,13 @@ class TextbookPassage(DependentEntity):
 
         passage_dict = passage_data.model_dump(mode="json")
         textbook = self._get_textbook(passage_dict["textbook_urn"])
-        self._validate_artifact_belongs_to_textbook(
+        artifact = self._artifact_of_textbook(
             passage_dict["textbook_urn"], str(passage_dict["artifact_id"])
         )
+        version, stale = ARTIFACT.derivation_version(
+            artifact, passage_dict.pop("artifact_version", None)
+        )
+        passage_dict.update(self._version_fields(version, stale))
         self._ensure_page_within_count(textbook, int(passage_dict["page_no"]))
 
         if passage_dict.get("sequence_no") is None:
@@ -415,7 +437,12 @@ class TextbookPassage(DependentEntity):
 
         textbook = self._get_textbook(textbook_urn)
         artifact_id = str(replace_data.artifact_id)
-        self._validate_artifact_belongs_to_textbook(textbook_urn, artifact_id)
+        artifact = self._artifact_of_textbook(textbook_urn, artifact_id)
+        # Validated before anything is deleted: a bad version must not cost
+        # the textbook its current passages.
+        artifact_version, stale = ARTIFACT.derivation_version(
+            artifact, replace_data.artifact_version
+        )
 
         textbook_update: Dict[str, Any] = {}
         if replace_data.page_count is not None:
@@ -435,7 +462,7 @@ class TextbookPassage(DependentEntity):
             textbook = {**textbook, **textbook_update}
             self._invalidate_textbook_cache(textbook_urn)
 
-        self.delete_for_textbook(textbook_urn, artifact_id=artifact_id)
+        deleted = self.delete_for_textbook(textbook_urn, artifact_id=artifact_id)
 
         passages = replace_data.passages
         documents: List[Dict[str, Any]] = []
@@ -462,6 +489,7 @@ class TextbookPassage(DependentEntity):
                 "structure_path": structure_path,
                 "extractor_name": replace_data.extractor_name,
                 "extractor_run_id": replace_data.extractor_run_id,
+                **self._version_fields(artifact_version, stale),
             }
             if creator:
                 document["creator"] = creator.get("preferred_username")
@@ -484,7 +512,11 @@ class TextbookPassage(DependentEntity):
         return {
             "textbook_urn": textbook_urn,
             "artifact_id": artifact_id,
+            "artifact_version": artifact_version,
+            "stale": stale,
             "replaced_count": len(documents),
+            # The console reports "N stored, M previous passage(s) removed".
+            "deleted_count": deleted.get("deleted_count", 0),
             "page_count": textbook.get("page_count"),
             "structure_tree_updated": replace_data.structure_tree is not None,
         }

@@ -378,7 +378,7 @@ class Textbook(Entity):
         TEXTBOOK_PASSAGE.delete_for_textbook(urn)
 
         for artifact in ARTIFACT.fetch(parent_urn=urn, include_unapproved=True):
-            ARTIFACT.delete_entity(artifact["id"])
+            ARTIFACT.delete_entity(artifact["id"], reason=f"textbook {urn} deleted")
 
         try:
             ELASTIC_CLIENT.delete_entity(index_name=self.collection_name, urn=urn)
