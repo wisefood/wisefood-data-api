@@ -193,9 +193,22 @@ The API uses **Keycloak-issued bearer tokens**. Send them in the `Authorization`
 Authorization: Bearer <access_token>
 ```
 
-Token verification and role extraction happen in `src/auth.py`. You can obtain a token via Keycloak directly, through `POST /api/v1/system/login`, or — for service-to-service callers — `POST /api/v1/system/mtm` (machine-to-machine).
+Token verification and role extraction happen in `src/auth.py`. You can obtain a token via Keycloak directly, through `POST /api/v1/system/login`, or — for platform services inside the cluster — `POST /api/v1/system/mtm` (machine-to-machine).
 
-Editorial roles of particular importance: `admin`, `expert`, `agent`.
+A token is accepted only when all of these hold:
+
+- it is signed by and issued for the configured realm (`KEYCLOAK_REALM`, `KEYCLOAK_ISSUER_URL`) and not expired;
+- it is an access token (`typ: Bearer`), not an ID token;
+- its `aud` names one of `KEYCLOAK_AUDIENCES` (default `wisefood-api,account,master-realm`; `aud` must be present);
+- its `azp` (the client it was issued to) is one of `KEYCLOAK_ALLOWED_CLIENTS` (default `wisefood-ui,wisefood-api,foodchat,foodscholar,recipewrangler`). Tokens minted for `admin-cli`, `security-admin-console`, `minio` or any other client of the realm are refused.
+
+Roles are the token's **realm roles** plus its client roles **for this API's own client** (`KEYCLOAK_CLIENT_ID`, `wisefood-api`). Client roles on any other client do not count. Editorial roles of particular importance: `admin`, `expert`, `agent`, and `pipeline` (below).
+
+On role-gated routes (every write, and the admin reads) the API also asks Keycloak whether the token is still active, cached for up to 30 seconds per token (`AUTH_INTROSPECT=privileged`, the default; `all` checks every route, `off` never). A deleted guest, a disabled editor or a logged-out session stops being able to write at once rather than when the token expires.
+
+**Machine-to-machine login.** `POST /api/v1/system/mtm` takes `{client_id, client_secret}` from a service in `MTM_TRUSTED_CLIENTS` (default `foodchat,foodscholar,recipewrangler`), lets Keycloak check the secret against that client, and returns **the token Keycloak issued to that client** — with that client's own roles. It is refused (403) when the request came through the ingress, i.e. carries `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Host` or `Forwarded` (`MTM_INTERNAL_ONLY=true`), and absent (404) with `MTM_ENABLED=false`. Services call it at `http://data-catalog:8000`.
+
+**The `pipeline` role.** FoodScholar's guideline pipeline imports, enriches and activates guidelines of guides that are not yet reviewed. Its own service account holds `pipeline` through `SERVICE_CLIENT_ROLES` (default `foodscholar:pipeline`: granted only when `azp` is `foodscholar` *and* the subject is `service-account-foodscholar`). `pipeline` may see unreviewed guides and make exactly these writes: guideline bulk import, `enrich-batch`, `/{id}/enrich`, `PATCH /{id}` and `editorial-policy`. The intended long-term home of this grant is a `wisefood-api` client role on that service account in Keycloak, after which `SERVICE_CLIENT_ROLES` can be emptied.
 
 ### Response envelope
 
@@ -234,7 +247,7 @@ Most searchable entities accept a common `SearchSchema` body (typically via `POS
 | `q` | string? | `null` | Full-text query. Multiple words are matched with **AND** — every term must appear, so more words narrow (not widen) the result set. |
 | `limit` | int (1–1000) | 10 | Page size |
 | `offset` | int (≥ 0) | 0 | Results to skip |
-| `fq` | string[]? | `null` | Filter queries, e.g. `region:IE`, `status:active`, `publication_year:[2018 TO 2023]` |
+| `fq` | string[]? | `null` | Filter queries, e.g. `region:IE`, `status:active`, `publication_year:[2018 TO 2023]` — see *Filter syntax* below |
 | `sort` | string? | `null` | ES-style sort, e.g. `publication_year desc`, `score desc` |
 | `fl` | string[]? | `null` | Fields to return. Supports `original:alias` renaming |
 | `fields` | string[]? | `null` | Facet fields to aggregate |
@@ -257,6 +270,9 @@ A search response returns:
 ```
 
 - **`total`** is the exact number of matching documents (the backend tracks total hits precisely rather than capping the count).
+- **`timed_out: true`** appears only when the search hit its time limit (`ELASTIC_SEARCH_TIMEOUT`, default `10s`) and the results are partial.
+
+**Filter syntax.** `fq` is a bounded subset of Lucene query syntax (`src/search_filters.py`): `field:value`, `field:"a phrase"`, `field:(a OR b)`, `field:[low TO high]` / `{low TO high}`, bare values, `AND`/`OR`/`NOT`/`&&`/`||`/`!`, `+`/`-` prefixes, parentheses (up to 8 levels), `field:*` (field exists), `*:*`, a trailing wildcard after at least two characters (`avoc*`), and backslash escapes. Regular expressions (`/.../`), leading or inner wildcards, `?`, fuzzy/proximity (`~`), boosts (`^`) and wildcard field names (`*:x`, `tit*:x`) are refused with a 422 that names the reason. Limits: 32 filters per request, 4096 characters and 256 values per filter, 1024 values in total. `q` is at most 2000 characters, `fl` 200 fields, `fields`/`highlight_fields` 100.
 - **`max_result_window`** is the largest `offset + limit` the backend will serve — see below.
 
 ### Pagination & the result window
@@ -273,11 +289,11 @@ To paginate safely:
 
 ### Endpoint reference
 
-OpenAPI docs at `/docs` are authoritative; this is the route-group summary.
+OpenAPI docs at `/docs` (`/redoc`, `/openapi.json`) are authoritative where they are served: only with `API_DOCS_ENABLED=true`, which is off by default. This is the route-group summary.
 
 | Group | Prefix | Highlights |
 |-------|--------|------------|
-| System | `/api/v1/system` | `GET /ping`, `GET /info`, `POST /login`, `POST /mtm` |
+| System | `/api/v1/system` | `GET /ping`, `GET /info`, `GET /health` (up/down per part; full report for admins), `POST /login`, `POST /mtm` (in-cluster) |
 | Guides | `/api/v1/guides` | list · `autocomplete` · `fetch` · `search` · `GET/POST/PATCH/DELETE /{urn}` |
 | Guidelines | `/api/v1/guidelines` | list · `autocomplete` · `fetch` · `search` · guide-scoped search · bulk import · `GET/POST/PATCH/DELETE /{urn}` |
 | Articles | `/api/v1/articles` | list · `autocomplete` · `fetch` · `search` · `GET/POST/PATCH/DELETE /{urn}` · `PATCH /{urn}/enhance` |
@@ -285,7 +301,7 @@ OpenAPI docs at `/docs` are authoritative; this is the route-group summary.
 | Textbook passages | `/api/v1/textbook-passages` | search · bulk replace · `GET/POST/PATCH/DELETE /{urn}` |
 | Recipe collections | `/api/v1/rcollections` | list · `autocomplete` · `fetch` · `search` · `GET/POST/PATCH/DELETE /{urn}` |
 | Organizations | `/api/v1/organizations` | list · `autocomplete` · `search` · `GET/POST/PATCH /{urn}` |
-| Food composition tables | `/api/v1/fctables` | list · `autocomplete` · `fetch` · `search` · `GET/POST/PATCH/DELETE /{urn}` |
+| Food composition tables | `/api/v1/fctables` | list · `autocomplete` · `fetch` · `search` · `GET/POST/PATCH/DELETE /{urn}` (DELETE marks `deleted`; `?purge=true` removes, admin only) |
 | Artifacts | `/api/v1/artifacts` | create · upload · `GET /{urn}` · download · S3 presign · `PATCH/DELETE /{urn}` |
 
 ### Worked example: searching articles
@@ -340,7 +356,7 @@ The API distinguishes between privileged reviewers and general authenticated use
 
 For guides, guidelines, and guide-linked artifacts:
 
-- users with `admin` or `expert` roles can view unapproved content
+- users with `admin` or `expert` roles (and FoodScholar's pipeline, `pipeline`) can view unapproved content
 - other authenticated users only see records that are verified or active
 - hidden records behave as not found on direct reads
 - guide artifacts inherit visibility from the parent guide
@@ -350,6 +366,9 @@ On the write side:
 - guide and guideline create/update/delete endpoints require `admin` or `expert`
 - artifact create/upload/update/delete endpoints require `admin` or `expert`
 - article create/update/delete/enhance endpoints allow `admin`, `expert`, or `agent`
+- food composition table and organization create/update endpoints require `admin` or `expert`; deleting a food composition table marks it `deleted` (restore by setting `status` back) and `?purge=true` removal is `admin` only
+- FoodScholar's pipeline writes (guideline import, enrichment, page summaries, editorial policy) also accept `pipeline`
+- every other route needs a valid token; only `GET /system/ping`, `/info`, `/health` and `POST /system/login`, `/mtm` do not (a test, `tests/test_route_authorization.py`, enforces this for every router)
 
 ### 4. File Handling Through Artifacts
 
@@ -483,9 +502,13 @@ You will still need reachable Elasticsearch, Redis, MinIO, and Keycloak services
 
 ## Environment Variables
 
-The main configuration lives in `src/main.py` and is populated from environment variables. Important settings include:
+The configuration lives in `src/app_config.py` and is populated from environment variables. `KEYCLOAK_CLIENT_SECRET` and `MINIO_ROOT_PASSWORD` have no built-in default: the service refuses to start without them (`ALLOW_INSECURE_DEFAULTS=true` restores the old development fallbacks; never set it in a cluster). Important settings include:
 
-- `HOST`, `PORT`, `DEBUG`
+- `HOST`, `PORT`, `DEBUG` (default `false`)
+- `API_DOCS_ENABLED` (default `false`), `CORS_ORIGINS` (default `https://wisefood.gr`)
+- `KEYCLOAK_AUDIENCES`, `KEYCLOAK_ALLOWED_CLIENTS`, `SERVICE_CLIENT_ROLES`, `AUTH_INTROSPECT` — see *Authentication*
+- `MTM_ENABLED`, `MTM_INTERNAL_ONLY`, `MTM_TRUSTED_CLIENTS`, `LOGIN_INTERNAL_ONLY` (default `false`)
+- `ELASTIC_SEARCH_TIMEOUT` (default `10s`)
 - `CONTEXT_PATH`, `APP_EXT_DOMAIN`
 - `ELASTIC_HOST`, `ES_DIM`, `ELASTIC_MAX_RESULT_WINDOW`
 - `EMBEDDING_MODEL`
@@ -498,6 +521,22 @@ The main configuration lives in `src/main.py` and is populated from environment 
 - optional PostgreSQL settings for SQLAlchemy-backed components
 
 See `.env.example` for a minimal starting point.
+
+## Deployment Notes
+
+### What the ingress should not route publicly
+
+The service is reached publicly under `/dc` and in-cluster at `http://data-catalog:8000`. These paths are for the cluster only; block them on the public ingress (for ingress-nginx, a `server-snippet`/`configuration-snippet` `location` returning 404, or a separate Ingress without them):
+
+- `/dc/api/v1/system/mtm` — machine login for platform services. The code also refuses it when the request carries the ingress's forwarding headers, so blocking it is defence in depth.
+- `/dc/docs`, `/dc/redoc`, `/dc/openapi.json` — off unless `API_DOCS_ENABLED=true`.
+- `/dc/api/v1/system/login` — optional: external SDK users log in through it today; set `LOGIN_INTERNAL_ONLY=true` once they use Keycloak directly.
+
+`/dc/api/v1/system/health` may stay public: without an admin token it reports only up/down per part.
+
+### Container
+
+The image runs as uid 10001 (user `app`, `HOME=/home/app`) and bakes the embedding model in at build time (`PRELOAD_EMBEDDING_MODEL=true`). Set `runAsNonRoot: true` / `runAsUser: 10001` in the pod spec if you like; nothing in the service writes outside `HOME` and the temp directory.
 
 ## Development Notes
 
@@ -527,6 +566,8 @@ A few areas are intentionally still evolving:
 ### Current Testing State
 
 Automated test coverage is still lightweight. In practice, much of the recent verification has been done through schema validation, targeted `py_compile` checks, endpoint-level manual testing, and Elasticsearch-backed integration checks during development.
+
+`python -m pytest tests` runs without Elasticsearch, Keycloak, Redis or MinIO: `tests/conftest.py` stands in a `main` module built from `app_config` and imports `backend.elastic` against a fake client, so routers and entities can be exercised with `fastapi.testclient`.
 
 ## What Reviewers Should Pay Attention To
 

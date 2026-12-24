@@ -1,12 +1,40 @@
+from typing import Any, Dict, Optional
+
 from fastapi import APIRouter, Request, Depends
 from routers.generic import render
-from auth import auth
+from auth import auth, optional_auth, has_any_role
 from schemas import LoginSchema, MTMSchema
 import kutils
-from exceptions import AuthenticationError
+from exceptions import AuthorizationError, NotFoundError
 from backend.minio import MINIO
 
 router = APIRouter(prefix="/api/v1/system", tags=["System Operations"])
+
+# Headers the ingress controller sets on every request it forwards (and that
+# overwrite whatever a client sends). A request carrying one came through the
+# public ingress; platform services call http://data-catalog:8000 directly
+# and send none of them.
+FORWARDED_HEADERS = (
+    "x-forwarded-for",
+    "x-real-ip",
+    "x-forwarded-host",
+    "x-original-forwarded-for",
+    "forwarded",
+)
+
+
+def came_through_ingress(request: Request) -> bool:
+    return any(request.headers.get(name) for name in FORWARDED_HEADERS)
+
+
+def _require_internal(request: Request, route: str) -> None:
+    if came_through_ingress(request):
+        raise AuthorizationError(
+            detail=(
+                f"{route} is only available inside the cluster "
+                "(http://data-catalog:8000)."
+            )
+        )
 
 
 @router.get("/ping")
@@ -20,12 +48,36 @@ def ping(request: Request):
 def info(request: Request):
     from main import config
 
-    return {
+    info = {
         "service": "WiseFood Data Catalog API",
         "version": "0.0.1",
-        "docs": "/docs",
         "keycloak": config.settings["KEYCLOAK_EXT_URL"],
-        "minio": config.settings["MINIO_EXT_URL_CONSOLE"],
+    }
+    # The object-store console address is no longer advertised: it is an
+    # admin console. /docs is listed only where it is served.
+    if config.settings.get("API_DOCS_ENABLED"):
+        info["docs"] = "/docs"
+    return info
+
+
+def public_health(report: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    What anyone may know: whether each part is up. Nothing else.
+
+    The full report names every bucket, the object-store endpoint, the search
+    cluster's name and shard counts, worker internals and raw error strings
+    (internal host names and ports) — a map of the back end for whoever asks.
+    """
+    return {
+        "healthy": bool(report.get("healthy")),
+        "elasticsearch": {
+            "reachable": bool((report.get("elasticsearch") or {}).get("reachable"))
+        },
+        "redis": {"reachable": bool((report.get("redis") or {}).get("reachable"))},
+        "embedding_worker": {
+            "alive": bool((report.get("embedding_worker") or {}).get("alive"))
+        },
+        "storage": {"healthy": bool((report.get("storage") or {}).get("healthy"))},
     }
 
 
@@ -34,11 +86,23 @@ def info(request: Request):
     summary="Backing-service health",
     description=(
         "Reachability of Elasticsearch, Redis and MinIO. Unlike /ping, this "
-        "actually touches each dependency."
+        "actually touches each dependency.\n\n"
+        "Anyone gets up/down per part. An admin token gets the full report "
+        "(cluster state, worker internals, storage details)."
     ),
 )
 @render()
-def health(request: Request):
+def health(
+    request: Request,
+    viewer: Optional[Dict[str, Any]] = Depends(optional_auth()),
+):
+    report = _health_report()
+    if has_any_role(viewer, ("admin",)):
+        return report
+    return public_health(report)
+
+
+def _health_report() -> Dict[str, Any]:
     from datetime import datetime
 
     from backend.elastic import ELASTIC_CLIENT
@@ -142,12 +206,31 @@ def embedding_state(request: Request):
 @router.post("/login")
 @render()
 def login(request: Request, creds: LoginSchema):
+    from main import config
+
+    if config.settings.get("LOGIN_INTERNAL_ONLY"):
+        _require_internal(request, "Password login")
     return kutils.get_token(username=creds.username, password=creds.password)
 
 
-@router.post("/mtm")
+@router.post(
+    "/mtm",
+    summary="Machine-to-machine login (platform services, in-cluster only)",
+    description=(
+        "A trusted platform service proves its own Keycloak client secret and "
+        "gets back a token for its own client. Refused when the request came "
+        "through the public ingress (MTM_INTERNAL_ONLY) and absent when "
+        "MTM_ENABLED is false."
+    ),
+)
 @render()
 def mtm_login(request: Request, creds: MTMSchema):
+    from main import config
+
+    if not config.settings.get("MTM_ENABLED", True):
+        raise NotFoundError(detail="Not Found")
+    if config.settings.get("MTM_INTERNAL_ONLY", True):
+        _require_internal(request, "Machine login")
     return kutils.get_client_token(
         client_id=creds.client_id, client_secret=creds.client_secret
     )

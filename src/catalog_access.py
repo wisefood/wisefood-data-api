@@ -5,7 +5,9 @@ from __future__ import annotations
 from typing import Any, Dict, Iterable, List, Tuple
 
 
-PRIVILEGED_CATALOG_ROLES = frozenset({"admin", "expert"})
+# `pipeline` is FoodScholar's guideline pipeline (see SERVICE_CLIENT_ROLES):
+# it imports and enriches guides that are not yet reviewed, so it must see them.
+PRIVILEGED_CATALOG_ROLES = frozenset({"admin", "expert", "pipeline"})
 APPROVED_OR_ACTIVE_FILTER = "(review_status:verified OR status:active)"
 PUBLIC_CATALOG_FILTER = "(visibility:public AND (review_status:verified OR status:active))"
 
@@ -25,22 +27,78 @@ EXCLUDE_HIDDEN_READER_FILTER = "NOT reader_visibility:hidden"
 EXPERT_READER_LEVELS = frozenset({"expert"})
 
 
+def _settings() -> Dict[str, Any]:
+    try:
+        from main import config
+
+        return config.settings
+    except Exception:  # pragma: no cover - only outside the service
+        return {}
+
+
+def service_account_roles(
+    claims: Dict[str, Any] | None, settings: Dict[str, Any] | None = None
+) -> set[str]:
+    """
+    Catalog roles SERVICE_CLIENT_ROLES grants a platform service.
+
+    Only to that service's own service account: the token's authorized party
+    (`azp`, or `client_id` in an introspection reply) must be the client, and
+    the subject must be its service-account user. A person who signed in
+    through the same client gets nothing from this.
+    """
+    if not claims:
+        return set()
+    settings = _settings() if settings is None else settings
+    mapping = settings.get("SERVICE_CLIENT_ROLES") or {}
+    client = claims.get("azp") or claims.get("client_id")
+    if not client or client not in mapping:
+        return set()
+    username = str(claims.get("preferred_username") or claims.get("username") or "")
+    if username.lower() != f"service-account-{client}".lower():
+        return set()
+    return {str(role).strip().lower() for role in mapping[client] if role}
+
+
 def extract_roles(claims: Dict[str, Any] | None) -> set[str]:
-    """Collect normalized roles from JWT claims across realm and client scopes."""
+    """
+    The roles this catalog honours, normalized.
+
+    Realm roles, plus client roles of THIS API's client (KEYCLOAK_CLIENT_ID)
+    only, plus service_account_roles(). Client roles of any other client are
+    ignored: a role named `admin` or `expert` on some unrelated client of the
+    realm (MinIO, an app client) used to grant catalog writes.
+    """
     if not claims:
         return set()
 
+    settings = _settings()
     roles = set()
     realm_access = claims.get("realm_access") or {}
     roles.update(str(role).strip().lower() for role in (realm_access.get("roles") or []))
 
+    client_id = settings.get("KEYCLOAK_CLIENT_ID") or "wisefood-api"
     resource_access = claims.get("resource_access") or {}
-    for client_access in resource_access.values():
-        roles.update(
-            str(role).strip().lower() for role in (client_access.get("roles") or [])
-        )
+    own_client = resource_access.get(client_id) or {}
+    roles.update(str(role).strip().lower() for role in (own_client.get("roles") or []))
 
+    roles.update(service_account_roles(claims, settings))
     return {role for role in roles if role}
+
+
+def require_roles(
+    actor: Dict[str, Any] | None, allowed: Iterable[str], action: str
+) -> None:
+    """
+    Entity-layer authorization: raise unless `actor` holds one of `allowed`.
+
+    The routes already check the same roles; this keeps an entity method from
+    being a write path for anyone if it is ever called from somewhere else.
+    """
+    from exceptions import AuthorizationError
+
+    if not (extract_roles(actor) & {r.lower() for r in allowed}):
+        raise AuthorizationError(detail=f"Insufficient permissions to {action}")
 
 
 def can_view_unapproved_catalog(claims: Dict[str, Any] | None) -> bool:

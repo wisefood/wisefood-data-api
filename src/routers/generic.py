@@ -181,13 +181,38 @@ def install_error_handler(app: FastAPI) -> None:
         internal = _APIException.from_unexpected(exc)
         return _to_simple_response(request, internal)
 
+# Shown instead of the message of an unexpected server error. Those messages
+# are built as f"Failed to ... {e}" throughout the entities and carry raw
+# backend errors (index names, host:port, S3 keys, Keycloak responses).
+INTERNAL_ERROR_DETAIL = (
+    "Internal server error. The request id identifies it in the service logs."
+)
+
+
 def _to_simple_response(request: Request, exc: APIException):
     """
     Convert any APIException into the minimal shape.
+
+    A `server/internal` error keeps its message in the log (with the request
+    id) and gives the caller a generic one. Other errors, 5xx included, carry
+    messages written for the caller and are passed through.
     """
     title = exc.extra.get("title", exc.__class__.__name__)
     code = getattr(exc, "code", None)
     detail = exc.detail
+
+    if code == "server/internal" and detail != INTERNAL_ERROR_DETAIL:
+        import obs_context
+
+        log.error(
+            "api.internal_error",
+            extra={
+                "path": request.url.path,
+                "detail": detail,
+                "request_id": obs_context.get_request_id(),
+            },
+        )
+        detail = INTERNAL_ERROR_DETAIL
 
     body = {
         "success": False,
@@ -199,8 +224,14 @@ def _to_simple_response(request: Request, exc: APIException):
         "help": str(request.url),
     }
 
-    if getattr(exc, "errors", None):
+    if getattr(exc, "errors", None) and code != "server/internal":
         body["error"]["errors"] = exc.errors
+    if code == "server/internal":
+        import obs_context
+
+        request_id = obs_context.get_request_id()
+        if request_id:
+            body["error"]["request_id"] = request_id
         
     from fastapi.responses import JSONResponse
     return JSONResponse(
