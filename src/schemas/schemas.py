@@ -16,6 +16,8 @@ from pydantic import (
     ConfigDict,
 )
 
+from search_filters import validate_filter_queries
+
 
 # ---- enums & constrained types ----
 
@@ -58,24 +60,38 @@ class AIEnhancedField(str, Enum):
     AI_KEY_TAKEAWAYS = "ai_key_takeaways"
     AI_INDEXING_TIER = "ai_indexing_tier"
 
+# Bounds on a search request. A field name or an fl alias is short; the
+# lists are far longer than any caller needs and far shorter than "unbounded".
+FieldNameStr = Annotated[str, StringConstraints(min_length=1, max_length=200)]
+
+
 class SearchSchema(BaseModel):
-    q: Optional[str] = Field(default=None, description="Search query string")
+    q: Optional[Annotated[str, StringConstraints(max_length=2000)]] = Field(
+        default=None, description="Search query string"
+    )
     limit: int = Field(
         default=10, ge=1, le=1000, description="Maximum number of results to return"
     )
     offset: int = Field(
         default=0, ge=0, description="Number of results to skip for pagination"
     )
-    fl: Optional[List[str]] = Field(
+    fl: Optional[Annotated[List[FieldNameStr], Field(max_length=200)]] = Field(
         default=None, description="List of fields to include in the response"
     )
     fq: Optional[List[str]] = Field(
-        default=None, description="List of filter queries (e.g., 'status:active')"
+        default=None,
+        description=(
+            "List of filter queries (e.g., 'status:active'). A Lucene subset: "
+            "field:value, field:\"phrase\", field:(a OR b), field:[a TO b], "
+            "AND/OR/NOT, parentheses, field:* and a trailing wildcard. Regular "
+            "expressions, leading wildcards, fuzzy matching and field "
+            "wildcards are refused. At most 32 filters of 4096 characters."
+        ),
     )
-    sort: Optional[str] = Field(
+    sort: Optional[Annotated[str, StringConstraints(max_length=500)]] = Field(
         default=None, description="Sort order (e.g., 'created_at desc')"
     )
-    fields: Optional[List[str]] = Field(
+    fields: Optional[Annotated[List[FieldNameStr], Field(max_length=100)]] = Field(
         default=None, description="List of fields to aggregate for faceting"
     )
     facet_limit: int = Field(
@@ -85,16 +101,21 @@ class SearchSchema(BaseModel):
     highlight: bool = Field(
         default=False, description="Whether to return highlighted snippets"
     )
-    highlight_fields: Optional[List[str]] = Field(
+    highlight_fields: Optional[Annotated[List[FieldNameStr], Field(max_length=100)]] = Field(
         default=None,
         description="Fields to highlight (defaults to fl or all if None)",
     )
-    highlight_pre_tag: str = Field(
+    highlight_pre_tag: Annotated[str, StringConstraints(max_length=64)] = Field(
         default="<em>", description="HTML tag (or text) to prefix highlights"
     )
-    highlight_post_tag: str = Field(
+    highlight_post_tag: Annotated[str, StringConstraints(max_length=64)] = Field(
         default="</em>", description="HTML tag (or text) to suffix highlights"
     )
+
+    @field_validator("fq")
+    @classmethod
+    def _bounded_filter_queries(cls, value):
+        return validate_filter_queries(value)
 
 
 class Status(str, Enum):
@@ -1328,6 +1349,11 @@ class GuidelineEditorialPolicySchema(BaseModel):
         ),
     )
 
+    @field_validator("fq")
+    @classmethod
+    def _bounded_filter_queries(cls, value):
+        return validate_filter_queries(value)
+
     status: Optional[Status] = Field(
         None, description="New lifecycle status; omit to leave unchanged"
     )
@@ -1950,6 +1976,11 @@ class ArticleEditorialPolicySchema(BaseModel):
             "['study_type:\"Meta-analysis\"', 'topics:\"Cardiovascular health\"']"
         ),
     )
+
+    @field_validator("fq")
+    @classmethod
+    def _bounded_filter_queries(cls, value):
+        return validate_filter_queries(value)
 
     reader_visibility: Optional[ReaderVisibility] = Field(
         None, description="New reader visibility; omit to leave unchanged"

@@ -26,6 +26,7 @@ from catalog_access import (
 )
 from entity import DependentEntity
 from embedding_policy import embedding_is_stale
+from search_filters import filter_clause
 from entities.artifacts import ARTIFACT
 from exceptions import ConflictError, DataError, InternalError, NotFoundError
 from schemas import (
@@ -999,7 +1000,7 @@ class Guideline(DependentEntity):
             )
         for clause in fq or []:
             if isinstance(clause, str) and clause.strip():
-                filters.append({"query_string": {"query": clause.strip()}})
+                filters.append(filter_clause(clause.strip()))
 
         return {"bool": {"must": must, "filter": filters}}
 

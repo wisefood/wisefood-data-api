@@ -31,6 +31,7 @@ from schemas import (
 )
 
 from entity import Entity
+from search_filters import filter_clause
 from backend.embedding_queue import EMBEDDING_QUEUE
 from embedding_policy import (
     EMBEDDED_ARTICLE_FIELDS,
@@ -347,7 +348,7 @@ class Article(Entity):
             )
         for clause in fq or []:
             if isinstance(clause, str) and clause.strip():
-                filters.append({"query_string": {"query": clause.strip()}})
+                filters.append(filter_clause(clause.strip()))
 
         return {"bool": {"must": must, "filter": filters}}
 
