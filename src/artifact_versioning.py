@@ -659,8 +659,9 @@ def stamp_source_ref_versions(
         artifact_id = str(artifact_id)
         version = ref.get("artifact_version")
         if version is not None:
-            latest = latest_versions.get(artifact_id)
-            if int(version) < 1 or (latest is not None and int(version) > int(latest)):
+            # An artifact without version bookkeeping yet has exactly one file.
+            latest = latest_versions.get(artifact_id) or 1
+            if int(version) < 1 or int(version) > int(latest):
                 raise ValueError(
                     f"artifact_version {version} does not exist for artifact {artifact_id}."
                 )

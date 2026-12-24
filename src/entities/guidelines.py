@@ -364,12 +364,13 @@ class Guideline(DependentEntity):
         if not source_refs:
             return []
 
-        if artifact_ids is None:
-            artifact_ids = self._guide_artifact_versions(guide_urn)
         if isinstance(artifact_ids, dict):
             versions = artifact_ids
         else:
-            versions = {str(a): {} for a in artifact_ids}
+            versions = self._guide_artifact_versions(guide_urn)
+            if artifact_ids is not None:
+                wanted = {str(a) for a in artifact_ids}
+                versions = {k: v for k, v in versions.items() if k in wanted}
         artifact_ids = set(versions)
         if not artifact_ids:
             raise DataError(

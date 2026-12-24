@@ -435,11 +435,11 @@ mappings before it is written. See §2.8 for the old-pod hazard.
 | `scripts/migrate_artifact_versions.py` (new), `Dockerfile` | the migration; `scripts/` shipped in the image |
 | `scripts/check_mapping_sync.py` (new) | read-only pre-deploy report of the indices startup will create and the mapping properties it will push |
 | `tests/catalog_fakes.py` (new) | in-memory ES (conditional writes, create conflicts, DSL/fq subset) and MinIO, module stubs |
-| `tests/test_artifact_versioning_rules.py`, `test_artifact_versions_service.py`, `test_artifact_versions_api.py`, `test_artifact_migration.py` (new) | 94 tests |
+| `tests/test_artifact_versioning_rules.py`, `test_artifact_versions_service.py`, `test_artifact_versions_api.py`, `test_artifact_migration.py` (new) | 95 tests |
 
 ### 5.2 Tests
 
-`python -m pytest -q` → 185 passed, 2 failed. The two failures are
+`python -m pytest -q` → 186 passed, 2 failed. The two failures are
 `tests/test_embedding_worker_resilience.py` and fail identically on
 `origin/main` (`ebb07dc`) in this environment: importing
 `sentence_transformers` raises `TypeError: 'NoneType' object is not

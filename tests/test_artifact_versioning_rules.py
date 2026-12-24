@@ -262,6 +262,17 @@ class SourceRefPinningTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.stamp([{"artifact_id": ARTIFACT_ID, "page_start": 1, "artifact_version": 9}])
 
+    def test_unmigrated_artifact_only_has_version_one(self):
+        kwargs = dict(active_versions={ARTIFACT_ID: None}, latest_versions={ARTIFACT_ID: None})
+        ok = av.stamp_source_ref_versions(
+            [{"artifact_id": ARTIFACT_ID, "page_start": 1, "artifact_version": 1}], **kwargs
+        )
+        self.assertEqual(ok[0]["artifact_version"], 1)
+        with self.assertRaises(ValueError):
+            av.stamp_source_ref_versions(
+                [{"artifact_id": ARTIFACT_ID, "page_start": 1, "artifact_version": 2}], **kwargs
+            )
+
     def test_unmigrated_artifact_leaves_the_version_unset(self):
         refs = av.stamp_source_ref_versions(
             [{"artifact_id": ARTIFACT_ID, "page_start": 1, "page_end": 1}],
