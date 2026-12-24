@@ -368,6 +368,25 @@ def artifact_event_index(dim: int) -> Dict[str, Any]:
     }
 
 
+def catalog_marker_index(dim: int) -> Dict[str, Any]:
+    """Operational markers, e.g. the artifact-versioning heartbeat
+    (deployment_marker.py). One document per marker."""
+    del dim
+    return {
+        "settings": DEFAULT_SETTINGS,
+        "mappings": {
+            "dynamic": "strict",
+            "properties": {
+                "id": {"type": "keyword"},
+                "schema_version": {"type": "integer"},
+                "started_at": _DATE,
+                "heartbeat_at": _DATE,
+                "hostname": {"type": "keyword"},
+            },
+        },
+    }
+
+
 # ---------------------------------------------------------------------------
 # Guide index
 # ---------------------------------------------------------------------------

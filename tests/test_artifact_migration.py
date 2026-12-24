@@ -16,7 +16,10 @@ from pathlib import Path
 import catalog_fakes as cf  # noqa: F401
 from catalog_fakes import FAKE_ES, FAKE_MINIO
 
+from datetime import timedelta
+
 import artifact_versioning as av
+import deployment_marker
 from es_schema import artifact_index
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "migrate_artifact_versions.py"
@@ -53,10 +56,19 @@ def seed_legacy(artifact_id, *, data=None, file_size=None, s3=True):
     )
 
 
-def deploy_new_indices():
-    """What the new service does at startup."""
-    FAKE_ES.indices_present.update({"artifacts", "artifact_versions", "artifact_events"})
+def deploy_new_indices(settled=True):
+    """What the new service does at startup, and its heartbeat once the
+    rollout has settled (or just now, mid-rollout)."""
+    FAKE_ES.indices_present.update(
+        {"artifacts", "artifact_versions", "artifact_events", "catalog_markers"}
+    )
     FAKE_ES.mappings["artifacts"] = artifact_index(384)["mappings"]["properties"]
+    now = deployment_marker.utcnow()
+    started = now - timedelta(hours=1) if settled else now - timedelta(minutes=2)
+    FAKE_ES.put(
+        "catalog_markers",
+        deployment_marker.next_marker(None, started, "pod-a") | {"heartbeat_at": now.isoformat()},
+    )
 
 
 def run(apply, **kwargs):
@@ -198,7 +210,7 @@ class MappingSyncCheckTests(unittest.TestCase):
         from es_schema import guideline_index
 
         for name in check_mapping_sync.INDEX_BUILDERS:
-            if name in ("artifact_versions", "artifact_events"):
+            if name in ("artifact_versions", "artifact_events", "catalog_markers"):
                 continue
             FAKE_ES.indices_present.add(name)
             props = check_mapping_sync.INDEX_BUILDERS[name](384)["mappings"]["properties"]
@@ -211,7 +223,9 @@ class MappingSyncCheckTests(unittest.TestCase):
         before = FAKE_ES.snapshot()
         plan = check_mapping_sync.plan(FAKE_ES.client, 384)
         self.assertEqual(FAKE_ES.snapshot(), before)
-        self.assertEqual(sorted(plan["create"]), ["artifact_events", "artifact_versions"])
+        self.assertEqual(
+            sorted(plan["create"]), ["artifact_events", "artifact_versions", "catalog_markers"]
+        )
         self.assertEqual(
             plan["push"],
             {

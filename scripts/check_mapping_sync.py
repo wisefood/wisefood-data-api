@@ -36,6 +36,7 @@ INDEX_BUILDERS = {
     "artifacts": es_schema.artifact_index,
     "artifact_versions": es_schema.artifact_version_index,
     "artifact_events": es_schema.artifact_event_index,
+    "catalog_markers": es_schema.catalog_marker_index,
     "articles": es_schema.article_index,
     "organizations": es_schema.organization_index,
     "persons": es_schema.person_index,

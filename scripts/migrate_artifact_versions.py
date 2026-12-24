@@ -21,8 +21,12 @@ service adopts legacy artifacts as v1 without hashing them during a request).
 
 Safe to run twice and on a live system: versioned artifacts are skipped, every
 create is idempotent, every artifact write is conditional. It refuses to write
-until the new service version has created its indices and fields, so the order
-is always: deploy, then migrate.
+unless the new code is the code serving: its indices and fields must exist,
+and its heartbeat (deployment_marker.py) must be fresh and older than the
+settle period of a rolling update. So the order is always: deploy, wait for the
+rollout to finish, then migrate; and it refuses after a rollback.
+
+The dry run only stats objects (no download) unless --hash-in-dry-run.
 
 Dry run is the default. Run inside the catalog pod, which already has the
 environment (ELASTIC_HOST, MINIO_ENDPOINT, MINIO_ROOT, MINIO_ROOT_PASSWORD):
@@ -30,8 +34,10 @@ environment (ELASTIC_HOST, MINIO_ENDPOINT, MINIO_ROOT, MINIO_ROOT_PASSWORD):
     python /app/scripts/migrate_artifact_versions.py --dry-run
     python /app/scripts/migrate_artifact_versions.py --apply
 
-Options: --artifact ID (repeatable), --parent URN, --limit N,
---skip-checksums, --actor NAME (recorded on the events).
+Options: --artifact ID (repeatable), --parent URN, --limit N (both passes),
+--skip-checksums, --hash-in-dry-run, --confirm-no-old-pods (skip only the
+rollout settle wait, after `kubectl rollout status`), --actor NAME (recorded
+on the events).
 """
 
 from __future__ import annotations
@@ -46,6 +52,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+import deployment_marker  # noqa: E402
 from artifact_versioning import (  # noqa: E402
     EVENT_MIGRATION,
     EVENTS_INDEX,
@@ -93,6 +100,8 @@ class Migration:
         parent_urn: Optional[str] = None,
         limit: Optional[int] = None,
         fill_checksums: bool = True,
+        hash_in_dry_run: bool = False,
+        confirm_no_old_pods: bool = False,
         echo: Callable[[str], None] = lambda line: None,
     ):
         self.es = es
@@ -103,6 +112,8 @@ class Migration:
         self.parent_urn = parent_urn
         self.limit = limit
         self.fill_checksums = fill_checksums
+        self.hash_objects = apply or hash_in_dry_run
+        self.confirm_no_old_pods = confirm_no_old_pods
         self.echo = echo
         self.summary: Dict[str, Any] = {
             "mode": "apply" if apply else "dry-run",
@@ -138,6 +149,14 @@ class Migration:
                     problems.append(f"artifacts mapping lacks {field}")
         except Exception as e:
             problems.append(f"cannot read the artifacts mapping: {e}")
+        try:
+            marker = deployment_marker.read_marker(self.es)
+        except Exception as e:
+            marker = None
+            problems.append(f"cannot read the deployment marker: {e}")
+        problems.extend(
+            deployment_marker.assess(marker, allow_unsettled=self.confirm_no_old_pods)
+        )
         return problems
 
     # ------------------------------------------------------------------ #
@@ -199,6 +218,15 @@ class Migration:
             if getattr(e, "code", None) in ("NoSuchKey", "NoSuchObject", "NoSuchBucket"):
                 return {"exists": False}
             raise
+        if not self.hash_objects:
+            # Dry run: existence and size are enough to report, and reading
+            # every object of a live MinIO just to print a summary is not.
+            return {
+                "exists": True,
+                "size": getattr(stat, "size", None),
+                "sha256": None,
+                "content_type": getattr(stat, "content_type", None),
+            }
         response = self.storage.get_object(bucket, key)
         try:
             if hasattr(response, "stream"):
@@ -367,6 +395,8 @@ class Migration:
             raise
         key = "checksums_filled" if self.apply else "checksums_would_fill"
         for hit in response["hits"]["hits"]:
+            if self.limit is not None and self.summary[key] >= self.limit:
+                break
             version_doc = dict(hit["_source"])
             if not self.apply:
                 self.summary[key] += 1
@@ -494,6 +524,12 @@ def main(argv: Optional[List[str]] = None) -> int:  # pragma: no cover - CLI
     parser.add_argument("--parent", help="only artifacts of this parent URN")
     parser.add_argument("--limit", type=int, help="stop after N artifacts")
     parser.add_argument("--skip-checksums", action="store_true", help="skip the checksum pass")
+    parser.add_argument("--hash-in-dry-run", action="store_true", help="read and hash objects in a dry run too")
+    parser.add_argument(
+        "--confirm-no-old-pods",
+        action="store_true",
+        help="skip the rollout settle wait (check `kubectl rollout status` first)",
+    )
     parser.add_argument("--actor", default="migration", help="name recorded on the events")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
@@ -509,6 +545,8 @@ def main(argv: Optional[List[str]] = None) -> int:  # pragma: no cover - CLI
         parent_urn=args.parent,
         limit=args.limit,
         fill_checksums=not args.skip_checksums,
+        hash_in_dry_run=args.hash_in_dry_run,
+        confirm_no_old_pods=args.confirm_no_old_pods,
         echo=print if args.verbose else (lambda line: None),
     )
     if not args.apply:
