@@ -24,6 +24,7 @@ from es_schema import (
 )
 from schemas import SearchSchema
 from exceptions import InvalidError
+from search_filters import filter_clause
 import logging
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,7 @@ MAX_RESULT_WINDOW = min(
     int(os.getenv("ELASTIC_MAX_RESULT_WINDOW", "50000")), 1_000_000
 )
 SCROLL_KEEPALIVE = os.getenv("ELASTIC_SCROLL_KEEPALIVE", "1m")
+SEARCH_TIMEOUT = os.getenv("ELASTIC_SEARCH_TIMEOUT", "10s")
 SCROLL_BATCH_SIZE = int(os.getenv("ELASTIC_SCROLL_BATCH_SIZE", "1000"))
 
 # Every index this service owns, and how to build its mapping. Bootstrap walks
@@ -1027,14 +1029,20 @@ class ElasticsearchClientSingleton:
                 }
             )
 
+        # Every fq string was checked against the accepted Lucene subset when
+        # the SearchSchema was built (search_filters.validate_filter_query).
         filters = []
         if q.get("fq"):
             for fq in q["fq"]:
-                filters.append({"query_string": {"query": fq}})
+                filters.append(filter_clause(fq))
 
         body: Dict[str, Any] = {
             "from": q["offset"],
             "size": q["limit"],
+            # An upper bound on the time one search may take on the shared,
+            # single-node cluster. ES answers with what it has when it expires
+            # and says so in `timed_out`, which is passed on below.
+            "timeout": SEARCH_TIMEOUT,
             # Count all matching docs exactly instead of capping at ES's default
             # of 10000. Otherwise hits.total.value saturates at 10000 (relation
             # "gte"), which makes the UI render unreachable pages past the result
@@ -1191,7 +1199,7 @@ class ElasticsearchClientSingleton:
                     for b in agg_data["buckets"]
                 ]
 
-        return {
+        payload = {
             "results": results,
             "facets": facets,
             "total": response["hits"]["total"]["value"],
@@ -1199,6 +1207,11 @@ class ElasticsearchClientSingleton:
             # clamp pagination so it never requests a window the API will reject.
             "max_result_window": MAX_RESULT_WINDOW,
         }
+        if response.get("timed_out"):
+            # Partial results: present only when it happened, so callers that
+            # do not know the key see the same shape as before.
+            payload["timed_out"] = True
+        return payload
 
     from typing import Dict, Any
 

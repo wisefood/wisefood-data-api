@@ -481,6 +481,12 @@ def _install() -> None:
         sys.modules["backend.minio"] = minio_mod
     minio_mod.MINIO_CLIENT = lambda: FAKE_MINIO
     minio_mod.MINIO_PUBLIC_CLIENT = lambda: FAKE_MINIO
+    # The real module also exports these; routers imported later in the same
+    # run (e.g. routers.core via the route-authorization inventory) need them.
+    for name in ("MINIO", "MINIO_ADMIN", "MINIO_CONFIG"):
+        if not hasattr(minio_mod, name):
+            setattr(minio_mod, name, types.SimpleNamespace(get_client=lambda: FAKE_MINIO,
+                                                           get_public_client=lambda: FAKE_MINIO))
 
 
 _install()

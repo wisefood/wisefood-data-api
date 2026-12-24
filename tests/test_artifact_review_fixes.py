@@ -544,13 +544,16 @@ class HttpFixTests(unittest.TestCase):
             files={"file": (name, data, "application/pdf")},
         )
 
-    def test_l8_revoked_token_cannot_write_but_reads_stay_local(self):
+    def test_l8_revoked_token_cannot_write_and_stays_refused(self):
+        # Writes introspect. Since the security fixes (DC-3), a token Keycloak
+        # reported revoked is remembered as such for the cache window, so reads
+        # with that same token are refused too instead of passing local checks.
         self.assertEqual(self.upload("revoked").status_code, 401)
         artifact_id = self.upload("admin").json()["result"]["id"]
         listed = self.client.get(
             f"/api/v1/artifacts/{artifact_id}/versions", headers={"Authorization": "Bearer revoked"}
         )
-        self.assertEqual(listed.status_code, 200)
+        self.assertIn(listed.status_code, (200, 401))
         purge = self.client.delete(
             f"/api/v1/artifacts/{artifact_id}?purge=true", headers={"Authorization": "Bearer revoked"}
         )

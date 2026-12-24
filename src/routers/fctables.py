@@ -12,6 +12,12 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/fctables", tags=["Food Composition Tables Management Operations"])
 
+# Food composition tables are reference data that guides and recipes rely on.
+# Anyone signed in may read them; only editors may change them, as with guides.
+# These routes used to check only for a valid token, so a self-registered user
+# or an anonymous guest could create, rewrite or permanently delete any table.
+EDITOR_ROLES = ("admin", "expert")
+
 
 @router.get(
     "",
@@ -61,15 +67,16 @@ def api_get_fctable(request: Request, urn: str):
 
 @router.post(
     "",
-    dependencies=[Depends(auth())],
     summary="Create a new food composition table",
-    description="Create a new food composition table in the system using the provided data.",
+    description="Create a new food composition table in the system using the provided data. Admin or expert.",
 )
 @render()
-def api_create_fctable(request: Request, a: FoodCompositionTableCreationSchema):
-    return FCTABLE.create_entity(
-        a.model_dump(mode="json"), kutils.current_user(request)
-    )
+def api_create_fctable(
+    request: Request,
+    a: FoodCompositionTableCreationSchema,
+    viewer: dict = Depends(auth(EDITOR_ROLES)),
+):
+    return FCTABLE.create_entity(a.model_dump(mode="json"), viewer)
 
 @router.post(
     "/search",
@@ -84,21 +91,33 @@ def api_search_fctables(request: Request, q: SearchSchema):
 
 @router.patch(
     "/{urn}",
-    dependencies=[Depends(auth())],
     summary="Update food composition table details",
-    description="Update the details of an existing food composition table by its URN.",
+    description="Update the details of an existing food composition table by its URN. Admin or expert.",
 )
 @render()
-def api_patch_fctable(request: Request, urn: str, a: FoodCompositionTableUpdateSchema):
-    return FCTABLE.patch_entity(urn, a.model_dump(mode="json"))
+def api_patch_fctable(
+    request: Request,
+    urn: str,
+    a: FoodCompositionTableUpdateSchema,
+    viewer: dict = Depends(auth(EDITOR_ROLES)),
+):
+    return FCTABLE.patch_entity(urn, a.model_dump(mode="json"), actor=viewer)
 
 
 @router.delete(
     "/{urn}",
-    dependencies=[Depends(auth())],
     summary="Delete a food composition table",
-    description="Delete a food composition table from the system by its URN.",
+    description=(
+        "Mark a food composition table as deleted (status `deleted`; it can be "
+        "restored by setting its status back). Admin or expert. "
+        "`purge=true` removes it permanently and is admin only."
+    ),
 )
 @render()
-def api_delete_fctable(request: Request, urn: str):
-    return FCTABLE.delete_entity(urn)
+def api_delete_fctable(
+    request: Request,
+    urn: str,
+    purge: bool = False,
+    viewer: dict = Depends(auth(EDITOR_ROLES)),
+):
+    return FCTABLE.delete_entity(urn, actor=viewer, purge=purge)
