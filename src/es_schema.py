@@ -231,6 +231,25 @@ def artifact_index(dim: int) -> Dict[str, Any]:
                 "file_s3_url": {"type": "keyword"},
                 "file_type": {"type": "keyword"},
                 "file_size": {"type": "long"},
+                # Versioning: the pointer, the number allocator, and the
+                # provenance of the active version (mirrored from
+                # artifact_versions so existing readers need no second call).
+                "active_version": {"type": "integer"},
+                "latest_version": {"type": "integer"},
+                "sha256": {"type": "keyword"},
+                "content_type": {"type": "keyword"},
+                "original_filename": {"type": "keyword"},
+                # Absent = live; "deleted" = soft-deleted (objects and history kept).
+                "status": {"type": "keyword"},
+                "deleted_at": {
+                    "type": "date",
+                    "format": "strict_date_optional_time||epoch_millis",
+                },
+                "deleted_by": {"type": "keyword"},
+                "purged_at": {
+                    "type": "date",
+                    "format": "strict_date_optional_time||epoch_millis",
+                },
                 "created_at": {
                     "type": "date",
                     "format": "strict_date_optional_time||epoch_millis",
@@ -259,6 +278,92 @@ def artifact_index(dim: int) -> Dict[str, Any]:
                 },
 
             }
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Artifact versions and artifact events
+#
+# Separate indices rather than arrays inside the artifact document: artifact
+# documents are hydrated into every parent read and validated by a strict
+# schema, appending to a nested array rewrites the whole document (and two
+# concurrent appends lose one), and history has to page and filter on its
+# own. Both are `dynamic: strict` so an unexpected field fails loudly instead
+# of being mapped as text; snapshots (`before`, `after`, `details`) are stored
+# but not indexed, so their shape is free.
+# ---------------------------------------------------------------------------
+
+_DATE = {"type": "date", "format": "strict_date_optional_time||epoch_millis"}
+
+
+def artifact_version_index(dim: int) -> Dict[str, Any]:
+    """One immutable document per uploaded file; id = `{artifact_id}:v{n}`."""
+    del dim
+    return {
+        "settings": DEFAULT_SETTINGS,
+        "mappings": {
+            "dynamic": "strict",
+            "properties": {
+                "id": {"type": "keyword"},
+                "artifact_id": {"type": "keyword"},
+                "parent_urn": {"type": "keyword"},
+                "version": {"type": "integer"},
+                "status": {"type": "keyword"},
+                "file_s3_url": {"type": "keyword"},
+                "file_type": {"type": "keyword"},
+                "content_type": {"type": "keyword"},
+                "file_size": {"type": "long"},
+                "sha256": {"type": "keyword"},
+                "original_filename": {"type": "keyword"},
+                "source": {"type": "keyword"},
+                "source_url": {"type": "keyword"},
+                "change_note": {
+                    "type": "text",
+                    "analyzer": "default_text",
+                    "search_analyzer": "default_text",
+                },
+                "derived_from_version": {"type": "integer"},
+                "derived_from_source": {"type": "keyword"},
+                "identical_to_version": {"type": "integer"},
+                "uploaded_by": {"type": "keyword"},
+                "uploaded_by_sub": {"type": "keyword"},
+                "uploaded_at": _DATE,
+                "deleted_at": _DATE,
+                "deleted_by": {"type": "keyword"},
+                "purged_at": _DATE,
+                "purged_by": {"type": "keyword"},
+            },
+        },
+    }
+
+
+def artifact_event_index(dim: int) -> Dict[str, Any]:
+    """Append-only history of every artifact change."""
+    del dim
+    return {
+        "settings": DEFAULT_SETTINGS,
+        "mappings": {
+            "dynamic": "strict",
+            "properties": {
+                "id": {"type": "keyword"},
+                "artifact_id": {"type": "keyword"},
+                "parent_urn": {"type": "keyword"},
+                "event": {"type": "keyword"},
+                "version": {"type": "integer"},
+                "previous_version": {"type": "integer"},
+                "actor": {"type": "keyword"},
+                "actor_sub": {"type": "keyword"},
+                "at": _DATE,
+                "note": {
+                    "type": "text",
+                    "analyzer": "default_text",
+                    "search_analyzer": "default_text",
+                },
+                "before": {"type": "object", "enabled": False},
+                "after": {"type": "object", "enabled": False},
+                "details": {"type": "object", "enabled": False},
+            },
         },
     }
 
@@ -490,6 +595,9 @@ def guideline_index(dim: int) -> Dict[str, Any]:
                     "type": "nested",
                     "properties": {
                         "artifact_id": {"type": "keyword"},
+                        # The artifact version the pages refer to. Absent on
+                        # refs written before versioning, which means 1.
+                        "artifact_version": {"type": "integer"},
                         "page_start": {"type": "integer"},
                         "page_end": {"type": "integer"},
                         "section_label": {
@@ -890,6 +998,15 @@ def textbook_passage_index(dim: int) -> Dict[str, Any]:
                 "id": {"type": "keyword"},
                 "textbook_urn": {"type": "keyword"},
                 "artifact_id": {"type": "keyword"},
+                # The artifact version the passage was cut from (absent = 1),
+                # and whether that is no longer the active version.
+                "artifact_version": {"type": "integer"},
+                "stale": {"type": "boolean"},
+                "stale_since": {
+                    "type": "date",
+                    "format": "strict_date_optional_time||epoch_millis",
+                },
+                "stale_reason": {"type": "keyword"},
                 "page_no": {"type": "integer"},
                 "sequence_no": {"type": "integer"},
                 "text": {
@@ -1235,3 +1352,44 @@ def rag_chunk_index(dim: int) -> Dict[str, Any]:
             }
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Mapping sync
+# ---------------------------------------------------------------------------
+
+
+def missing_mapping_properties(
+    desired: Dict[str, Any], live: Dict[str, Any]
+) -> Dict[str, Any]:
+    """
+    The part of `desired` that the live mapping lacks, ready for put_mapping.
+
+    Recurses into object and nested fields that exist on both sides, so a new
+    sub-property of an existing nested field (e.g. guidelines.source_refs) is
+    pushed too; the parent's `type: nested` is repeated because ES requires it.
+    Never proposes a type change: a field whose type differs, or whose object is
+    disabled on either side, is left alone.
+    """
+    missing: Dict[str, Any] = {}
+    for field, definition in (desired or {}).items():
+        if field not in (live or {}):
+            missing[field] = definition
+            continue
+        live_definition = live[field] or {}
+        desired_props = definition.get("properties")
+        if not desired_props:
+            continue
+        if definition.get("enabled", True) is False or live_definition.get("enabled", True) is False:
+            continue
+        if definition.get("type", "object") != live_definition.get("type", "object"):
+            continue
+        sub = missing_mapping_properties(
+            desired_props, live_definition.get("properties") or {}
+        )
+        if sub:
+            entry: Dict[str, Any] = {"properties": sub}
+            if definition.get("type") == "nested":
+                entry["type"] = "nested"
+            missing[field] = entry
+    return missing

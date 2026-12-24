@@ -500,6 +500,30 @@ class ArtifactSchema(BaseModel):
     language: Union[Iso639_1, None] = Field(
         default=None, description="Language code (ISO 639-1), e.g., 'en'"
     )
+    # Versioning. All optional: artifacts indexed before versioning carry none
+    # of them until the migration runs. The file fields above, together with
+    # sha256 / content_type / original_filename, mirror the active version.
+    active_version: Optional[int] = Field(
+        None, ge=1, description="Version number currently served by download/presign"
+    )
+    latest_version: Optional[int] = Field(
+        None, ge=1, description="Highest version number ever allocated (never reused)"
+    )
+    sha256: Optional[str] = Field(
+        None, description="SHA-256 of the active version's bytes (hex)"
+    )
+    content_type: Optional[str] = Field(
+        None, description="Content type the active version was uploaded with"
+    )
+    original_filename: Optional[str] = Field(
+        None, description="File name the active version was uploaded as"
+    )
+    status: Optional[Literal["deleted"]] = Field(
+        None, description="Absent for live artifacts; 'deleted' once soft-deleted"
+    )
+    deleted_at: Optional[datetime] = None
+    deleted_by: Optional[str] = None
+    purged_at: Optional[datetime] = None
 
     def model_dump(self, **kwargs):
         data = super().model_dump(**kwargs)
@@ -538,8 +562,12 @@ class ArtifactCreationSchema(BaseModel):
 
 class ArtifactUpdateSchema(BaseModel):
     """
-    Schema for updating an existing artifact. All fields optional.
-    System fields (id, parent_urn, creator, created_at, updated_at) cannot be modified.
+    Metadata update for an artifact. All fields optional.
+
+    Never creates a file version: the file is changed by uploading a new
+    version. System fields (id, parent_urn, creator, created_at, updated_at,
+    versioning fields) cannot be modified. `file_type` stays accepted because
+    the console and wisefood-client always send it.
     """
 
     model_config = ConfigDict(
@@ -547,11 +575,96 @@ class ArtifactUpdateSchema(BaseModel):
         str_strip_whitespace=True,
         use_enum_values=True,
     )
-    file_type: str = Field(
-        ..., description="File extension without the leading dot (e.g., 'pdf')"
+    file_type: Optional[NonEmptyStr] = Field(
+        None, description="File extension without the leading dot (e.g., 'pdf')"
     )
     title: NonEmptyStr | None = None
     description: NonEmptyStr | None = None
+    language: Union[Iso639_1, None] = Field(
+        default=None, description="Language code (ISO 639-1), e.g., 'en'"
+    )
+
+
+ArtifactVersionStatus = Literal["pending", "available", "failed", "deleted", "purged"]
+ArtifactVersionSource = Literal["upload", "import", "url", "migration"]
+ArtifactEventType = Literal[
+    "created",
+    "version_uploaded",
+    "version_activated",
+    "metadata_updated",
+    "version_deleted",
+    "version_purged",
+    "artifact_deleted",
+    "artifact_purged",
+    "migration",
+]
+
+
+class ArtifactVersionSchema(BaseModel):
+    """One immutable uploaded file of an artifact, with its provenance."""
+
+    model_config = ConfigDict(extra="forbid", use_enum_values=True)
+
+    id: str = Field(..., description="`{artifact_id}:v{version}`")
+    artifact_id: UUID
+    parent_urn: Optional[str] = None
+    version: int = Field(..., ge=1)
+    status: ArtifactVersionStatus
+    file_s3_url: Optional[str] = None
+    file_type: Optional[str] = None
+    content_type: Optional[str] = None
+    file_size: Optional[int] = None
+    sha256: Optional[str] = None
+    original_filename: Optional[str] = None
+    source: ArtifactVersionSource
+    source_url: Optional[str] = None
+    change_note: Optional[str] = None
+    derived_from_version: Optional[int] = None
+    derived_from_source: Optional[str] = None
+    identical_to_version: Optional[int] = None
+    uploaded_by: Optional[str] = None
+    uploaded_by_sub: Optional[str] = None
+    uploaded_at: Optional[datetime] = None
+    deleted_at: Optional[datetime] = None
+    deleted_by: Optional[str] = None
+    purged_at: Optional[datetime] = None
+    purged_by: Optional[str] = None
+    # Computed on read, never stored.
+    is_active: Optional[bool] = None
+    stored: Optional[bool] = Field(
+        None,
+        description="False for the version 1 of a pre-versioning artifact that has not been migrated yet",
+    )
+
+
+class ArtifactEventSchema(BaseModel):
+    """One entry of an artifact's append-only history."""
+
+    model_config = ConfigDict(extra="forbid", use_enum_values=True)
+
+    id: str
+    artifact_id: UUID
+    parent_urn: Optional[str] = None
+    event: ArtifactEventType
+    version: Optional[int] = None
+    previous_version: Optional[int] = None
+    actor: Optional[str] = None
+    actor_sub: Optional[str] = None
+    at: datetime
+    before: Optional[Dict[str, Any]] = None
+    after: Optional[Dict[str, Any]] = None
+    note: Optional[str] = None
+    details: Optional[Dict[str, Any]] = None
+
+
+class ArtifactActivationSchema(BaseModel):
+    """Body of POST /artifacts/{id}/versions/{n}/activate."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    note: Optional[NonEmptyStr] = Field(
+        None, description="Why this version is being activated (recorded in history)"
+    )
 
 
 class GuideSchema(BaseSchema):
@@ -882,6 +995,14 @@ class GuidelineSourceReferenceSchema(BaseModel):
 
     artifact_id: Optional[UUID] = Field(
         None, description="Guide artifact ID that contains the referenced rule"
+    )
+    artifact_version: Optional[int] = Field(
+        None,
+        ge=1,
+        description=(
+            "Artifact version the page numbers refer to. Defaults to the active "
+            "version for new refs; absent on refs written before versioning (= 1)."
+        ),
     )
     page_start: int = Field(..., ge=1, description="First page containing the rule")
     page_end: Optional[int] = Field(
@@ -2292,6 +2413,17 @@ class TextbookPassageSchema(BaseModel):
     id: UUID = Field(..., description="Internal UUID")
     textbook_urn: UrnStr = Field(..., description="URN of the parent textbook")
     artifact_id: UUID = Field(..., description="Textbook artifact ID containing the passage")
+    artifact_version: Optional[int] = Field(
+        None,
+        ge=1,
+        description="Artifact version the passage was cut from (absent = 1, pre-versioning)",
+    )
+    stale: Optional[bool] = Field(
+        None,
+        description="True when the artifact's active version is not the one this passage was cut from",
+    )
+    stale_since: Optional[datetime] = None
+    stale_reason: Optional[str] = None
     page_no: int = Field(..., ge=1, description="Page number of the passage")
     sequence_no: int = Field(..., ge=1, description="Order of the passage in the page stream")
     text: NonEmptyAbstract = Field(..., description="Extracted passage text")
@@ -2331,6 +2463,11 @@ class TextbookPassageCreationSchema(BaseModel):
 
     textbook_urn: UrnStr = Field(..., description="URN of the parent textbook")
     artifact_id: UUID = Field(..., description="Textbook artifact ID containing the passage")
+    artifact_version: Optional[int] = Field(
+        None,
+        ge=1,
+        description="Artifact version the passage was cut from; defaults to the active version",
+    )
     page_no: int = Field(..., ge=1, description="Page number of the passage")
     sequence_no: Optional[int] = Field(
         None, ge=1, description="Order of the passage in the page stream"
@@ -2412,6 +2549,14 @@ class TextbookPassageBulkReplaceSchema(BaseModel):
     )
 
     artifact_id: UUID = Field(..., description="Textbook artifact ID these passages belong to")
+    artifact_version: Optional[int] = Field(
+        None,
+        ge=1,
+        description=(
+            "Artifact version the extractor read (send the X-Artifact-Version of the "
+            "download); defaults to the active version"
+        ),
+    )
     page_count: Optional[int] = Field(
         None, ge=1, description="Optional page count to write back to the textbook"
     )
