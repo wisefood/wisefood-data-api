@@ -180,3 +180,60 @@ class MigrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+_CHECK = Path(__file__).resolve().parents[1] / "scripts" / "check_mapping_sync.py"
+_check_spec = importlib.util.spec_from_file_location("check_mapping_sync", _CHECK)
+check_mapping_sync = importlib.util.module_from_spec(_check_spec)
+_check_spec.loader.exec_module(check_mapping_sync)
+
+
+class MappingSyncCheckTests(unittest.TestCase):
+    """The read-only pre-deploy check of what startup will push."""
+
+    def setUp(self):
+        cf.reset()
+
+    def test_reports_new_indices_and_missing_sub_properties(self):
+        from es_schema import guideline_index
+
+        for name in check_mapping_sync.INDEX_BUILDERS:
+            if name in ("artifact_versions", "artifact_events"):
+                continue
+            FAKE_ES.indices_present.add(name)
+            props = check_mapping_sync.INDEX_BUILDERS[name](384)["mappings"]["properties"]
+            FAKE_ES.mappings[name] = props
+        # The live guidelines index predates source_refs.artifact_version.
+        live = guideline_index(384)["mappings"]["properties"]
+        live["source_refs"]["properties"].pop("artifact_version")
+        FAKE_ES.mappings["guidelines"] = live
+
+        before = FAKE_ES.snapshot()
+        plan = check_mapping_sync.plan(FAKE_ES.client, 384)
+        self.assertEqual(FAKE_ES.snapshot(), before)
+        self.assertEqual(sorted(plan["create"]), ["artifact_events", "artifact_versions"])
+        self.assertEqual(
+            plan["push"],
+            {
+                "guidelines": {
+                    "source_refs": {
+                        "type": "nested",
+                        "properties": {"artifact_version": {"type": "integer"}},
+                    }
+                }
+            },
+        )
+
+    def test_index_list_matches_the_service_bootstrap(self):
+        import ast
+
+        source = (Path(__file__).resolve().parents[1] / "src" / "backend" / "elastic.py").read_text()
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Assign) and any(
+                getattr(t, "id", None) == "INDEX_BUILDERS" for t in node.targets
+            ):
+                keys = {k.value for k in node.value.keys}
+                break
+        else:
+            self.fail("INDEX_BUILDERS not found in backend/elastic.py")
+        self.assertEqual(keys, set(check_mapping_sync.INDEX_BUILDERS))

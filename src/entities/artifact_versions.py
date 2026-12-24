@@ -44,6 +44,11 @@ _SET_FIELDS_SCRIPT = (
 )
 # Upper bound on documents one derived-data refresh may rewrite.
 _MAX_DERIVED_DOCS = 200_000
+# Version and event writes refresh their (small, rarely written) index at once:
+# "wait_for" would park each of an upload's several sequential writes until the
+# next scheduled refresh, up to a second apiece. Artifact writes keep
+# "wait_for", like every other entity write in this service.
+_SMALL_INDEX_REFRESH = True
 
 
 class StaleWrite(Exception):
@@ -139,7 +144,7 @@ class ArtifactVersionStore:
                 id=document["id"],
                 document=document,
                 op_type="create",
-                refresh="wait_for",
+                refresh=_SMALL_INDEX_REFRESH,
             )
             return True
         except Exception as e:
@@ -152,7 +157,7 @@ class ArtifactVersionStore:
             index=self.versions_index,
             id=document["id"],
             document=document,
-            refresh="wait_for",
+            refresh=_SMALL_INDEX_REFRESH,
         )
 
     def delete_version_doc(self, artifact_id: str, version: int) -> None:
@@ -160,7 +165,7 @@ class ArtifactVersionStore:
             self.es.delete(
                 index=self.versions_index,
                 id=version_doc_id(artifact_id, version),
-                refresh="wait_for",
+                refresh=_SMALL_INDEX_REFRESH,
             )
         except Exception as e:
             if _status_of(e) != 404:
@@ -207,7 +212,7 @@ class ArtifactVersionStore:
                 index=self.events_index,
                 id=event["id"],
                 document=event,
-                refresh="wait_for",
+                refresh=_SMALL_INDEX_REFRESH,
                 **kwargs,
             )
             return True

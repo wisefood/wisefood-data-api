@@ -433,12 +433,13 @@ mappings before it is written. See §2.8 for the old-pod hazard.
 | `src/entities/guides.py`, `src/entities/textbooks.py` | cascade deletes record a reason |
 | `src/main.py` | CORS: `PATCH` allowed; version headers exposed |
 | `scripts/migrate_artifact_versions.py` (new), `Dockerfile` | the migration; `scripts/` shipped in the image |
+| `scripts/check_mapping_sync.py` (new) | read-only pre-deploy report of the indices startup will create and the mapping properties it will push |
 | `tests/catalog_fakes.py` (new) | in-memory ES (conditional writes, create conflicts, DSL/fq subset) and MinIO, module stubs |
-| `tests/test_artifact_versioning_rules.py`, `test_artifact_versions_service.py`, `test_artifact_versions_api.py`, `test_artifact_migration.py` (new) | 92 tests |
+| `tests/test_artifact_versioning_rules.py`, `test_artifact_versions_service.py`, `test_artifact_versions_api.py`, `test_artifact_migration.py` (new) | 94 tests |
 
 ### 5.2 Tests
 
-`python -m pytest -q` → 183 passed, 2 failed. The two failures are
+`python -m pytest -q` → 185 passed, 2 failed. The two failures are
 `tests/test_embedding_worker_resilience.py` and fail identically on
 `origin/main` (`ebb07dc`) in this environment: importing
 `sentence_transformers` raises `TypeError: 'NoneType' object is not
@@ -465,10 +466,20 @@ name) and the old response shapes; the migration's dry run writes nothing,
 apply backfills v1 with the existing key and computed checksum, a second run
 changes nothing, it refuses to write before deploy, reports missing objects
 and size mismatches, honours filters, loses a race to a live write without
-clobbering it, and fills checksums of adopted versions.
+clobbering it, and fills checksums of adopted versions; the mapping-sync
+check writes nothing and reports new indices and missing nested sub-properties,
+and its index list matches the service's.
 
 ### 5.3 Operational steps
 
+0. Before deploying, see what startup will change in the live mappings
+   (read-only; from a checkout of this branch with ES reachable, e.g. a
+   port-forward): `ELASTIC_HOST=http://localhost:9200 python scripts/check_mapping_sync.py`.
+   Expected: `create` = `artifact_versions`, `artifact_events`; `push` = the new
+   `artifacts` and `textbook_passages` fields and
+   `guidelines.source_refs.artifact_version` — plus any older sub-properties
+   that earlier releases declared but never reached the live index (startup
+   now pushes those too; review them).
 1. Build and deploy the image the usual way (it now contains `scripts/`).
    Prefer a moment without console edits; with one replica the old/new
    overlap is short (§2.8). Startup creates `artifact_versions` and

@@ -269,7 +269,7 @@ class Migration:
                         id=plan["version_doc"]["id"],
                         document=plan["version_doc"],
                         op_type="create",
-                        refresh="wait_for",
+                        refresh=False,
                     )
                 except Exception as e:
                     if _status(e) != 409:
@@ -290,7 +290,7 @@ class Migration:
                             document={**current_v1, **patch},
                             if_seq_no=existing["_seq_no"],
                             if_primary_term=existing["_primary_term"],
-                            refresh="wait_for",
+                            refresh=False,
                         )
                     except Exception as e:
                         if _status(e) != 409:
@@ -305,7 +305,7 @@ class Migration:
                     document=updated,
                     if_seq_no=got["_seq_no"],
                     if_primary_term=got["_primary_term"],
-                    refresh="wait_for",
+                    refresh=False,
                 )
             except Exception as e:
                 if _status(e) == 409:
@@ -332,7 +332,7 @@ class Migration:
                         details={"warnings": plan["warnings"]},
                     ),
                     op_type="create",
-                    refresh="wait_for",
+                    refresh=False,
                 )
             except Exception as e:
                 if _status(e) != 409:
@@ -393,7 +393,7 @@ class Migration:
                     document=current,
                     if_seq_no=got["_seq_no"],
                     if_primary_term=got["_primary_term"],
-                    refresh="wait_for",
+                    refresh=False,
                 )
             except Exception as e:
                 if _status(e) == 409:
@@ -420,7 +420,7 @@ class Migration:
                     document=artifact,
                     if_seq_no=got["_seq_no"],
                     if_primary_term=got["_primary_term"],
-                    refresh="wait_for",
+                    refresh=False,
                 )
                 return
             except Exception as e:
@@ -446,13 +446,27 @@ class Migration:
             except Exception as e:
                 logger.exception("migration failed for %s", artifact_id)
                 self.summary["errors"].append({"artifact_id": artifact_id, "error": str(e)})
+        # Writes above skip per-document refreshes (reads here are by id, which
+        # is real-time); make them searchable once, before the checksum pass
+        # searches for versions without one.
+        self._refresh()
         if self.fill_checksums:
             try:
                 self.fill_missing_checksums()
             except Exception as e:
                 logger.exception("checksum pass failed")
                 self.summary["errors"].append({"pass": "checksums", "error": str(e)})
+            self._refresh()
         return self.summary
+
+    def _refresh(self) -> None:
+        if not self.apply:
+            return
+        for index in (ARTIFACTS_INDEX, VERSIONS_INDEX, EVENTS_INDEX):
+            try:
+                self.es.indices.refresh(index=index)
+            except Exception:
+                logger.warning("could not refresh %s", index, exc_info=True)
 
 
 def _clients():  # pragma: no cover - needs a cluster
