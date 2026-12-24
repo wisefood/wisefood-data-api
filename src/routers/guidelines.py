@@ -17,6 +17,13 @@ from schemas import (
 
 router = APIRouter(prefix="/api/v1/guidelines", tags=["Dietary Guideline Operations"])
 
+# `pipeline` is FoodScholar's guideline pipeline acting as its own service
+# account (SERVICE_CLIENT_ROLES). These are the writes it makes: bulk import,
+# machine enrichment, page summaries, and activating a reviewed guide's rules.
+# It used to make them with wisefood-api's token, borrowed through
+# /system/mtm, which was a Keycloak master-realm admin token.
+PIPELINE_EDITOR_ROLES = ("admin", "expert", "pipeline")
+
 
 @router.get(
     "",
@@ -121,7 +128,7 @@ def api_search_guide_guidelines(
 
 @router.post(
     "/by-guide/{guide_urn}/import",
-    dependencies=[Depends(auth(("admin", "expert")))],
+    dependencies=[Depends(auth(PIPELINE_EDITOR_ROLES))],
     summary="Bulk import guidelines for a guide",
     description="Import up to 1000 guidelines into a guide in a single call. "
                 "sequence_no is auto-assigned for items that omit it.",
@@ -141,7 +148,7 @@ def api_bulk_import_guidelines(
 
 @router.post(
     "/enrich-batch",
-    dependencies=[Depends(auth(("admin", "expert")))],
+    dependencies=[Depends(auth(PIPELINE_EDITOR_ROLES))],
     summary="Batch machine enrichment of guidelines",
     description=(
         "Write machine-derived facets (life stage, setting, nutrients, ...) onto up to "
@@ -159,7 +166,7 @@ def api_enrich_guidelines_batch(
 
 @router.post(
     "/editorial-policy",
-    dependencies=[Depends(auth(("admin",)))],
+    dependencies=[Depends(auth(("admin", "pipeline")))],
     summary="Batch edit guideline lifecycle state",
     description=(
         "Bulk-set status/review_status/visibility/applicability_status on every matching "
@@ -203,7 +210,7 @@ def api_backfill_guideline_embeddings(
 
 @router.patch(
     "/{id}/enrich",
-    dependencies=[Depends(auth(("admin", "expert")))],
+    dependencies=[Depends(auth(PIPELINE_EDITOR_ROLES))],
     summary="Machine-enrich a single guideline",
     description=(
         "Write machine-derived facets onto one guideline. Human-edited values are "
@@ -244,7 +251,7 @@ def api_create_guideline(request: Request, g: GuidelineCreationSchema):
 
 @router.patch(
     "/{id}",
-    dependencies=[Depends(auth(("admin", "expert")))],
+    dependencies=[Depends(auth(PIPELINE_EDITOR_ROLES))],
     summary="Update dietary guideline",
     description="Partially update an existing dietary guideline identified by UUID.",
 )

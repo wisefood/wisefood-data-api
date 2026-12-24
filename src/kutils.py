@@ -200,23 +200,32 @@ def get_token(username, password):
     return KEYCLOAK_OPENID_CLIENT().token(username, password)
 
 
+# What a machine login hands back: the caller's own access token and its
+# lifetime. Never a refresh or ID token.
+_MTM_RESPONSE_FIELDS = ("access_token", "expires_in", "token_type", "scope")
+
+
 @raise_keycloak_error
 def get_client_token(client_id, client_secret):
     """
     Machine-to-machine login for the platform's own services.
 
-    The caller's client_id and client_secret are checked by Keycloak against
-    the caller's own client before anything is handed back, and only clients
-    listed in MTM_TRUSTED_CLIENTS are accepted. Until this check existed the
-    route ignored both values and gave this API's service-account token
-    (realm admin) to anyone who asked.
+    Only clients listed in MTM_TRUSTED_CLIENTS are accepted, and Keycloak
+    checks the caller's client_id and client_secret against the caller's own
+    client. The token returned is the one Keycloak just issued to the CALLER,
+    carrying only the caller's own roles.
 
-    The token returned is still this API's own: FoodScholar's guideline
-    workers call admin-only routes, so a service's own (agent) token is not
-    enough yet. Moving each service to its own token is the follow-up.
+    History: until 2026-10-31 this route ignored both values and gave this
+    API's service-account token to anyone; until this change it checked the
+    caller's secret and then still handed back this API's token. That client
+    holds the realm `admin` role in Keycloak's master realm (super-admin of
+    the whole identity provider), so a leaked FoodChat or FoodScholar secret
+    became full control of Keycloak. The catalog writes FoodScholar's
+    guideline pipeline needs are granted to its own service account through
+    SERVICE_CLIENT_ROLES (`pipeline`) instead.
 
     Returns:
-        dict: The token dictionary containing the access_token and additional details.
+        dict: access_token, expires_in, token_type and scope of the caller's token.
 
     Raises:
         AuthenticationError: If the client is not trusted or its secret is wrong.
@@ -235,13 +244,15 @@ def get_client_token(client_id, client_secret):
         verify=False,
     )
     try:
-        caller.token(grant_type="client_credentials")
+        token = caller.token(grant_type="client_credentials")
     except (KeycloakAuthenticationError, KeycloakPostError) as e:
         if getattr(e, "response_code", None) in (400, 401):
             raise AuthenticationError(detail="Invalid client credentials") from e
         raise
 
-    return KEYCLOAK_OPENID_CLIENT().token(grant_type="client_credentials")
+    if not isinstance(token, dict) or not token.get("access_token"):
+        raise AuthenticationError(detail="Invalid client credentials")
+    return {k: token[k] for k in _MTM_RESPONSE_FIELDS if k in token}
 
 
 def get_user_by_token(access_token):

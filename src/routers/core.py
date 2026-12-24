@@ -3,10 +3,36 @@ from routers.generic import render
 from auth import auth
 from schemas import LoginSchema, MTMSchema
 import kutils
-from exceptions import AuthenticationError
+from exceptions import AuthorizationError, NotFoundError
 from backend.minio import MINIO
 
 router = APIRouter(prefix="/api/v1/system", tags=["System Operations"])
+
+# Headers the ingress controller sets on every request it forwards (and that
+# overwrite whatever a client sends). A request carrying one came through the
+# public ingress; platform services call http://data-catalog:8000 directly
+# and send none of them.
+FORWARDED_HEADERS = (
+    "x-forwarded-for",
+    "x-real-ip",
+    "x-forwarded-host",
+    "x-original-forwarded-for",
+    "forwarded",
+)
+
+
+def came_through_ingress(request: Request) -> bool:
+    return any(request.headers.get(name) for name in FORWARDED_HEADERS)
+
+
+def _require_internal(request: Request, route: str) -> None:
+    if came_through_ingress(request):
+        raise AuthorizationError(
+            detail=(
+                f"{route} is only available inside the cluster "
+                "(http://data-catalog:8000)."
+            )
+        )
 
 
 @router.get("/ping")
@@ -142,12 +168,31 @@ def embedding_state(request: Request):
 @router.post("/login")
 @render()
 def login(request: Request, creds: LoginSchema):
+    from main import config
+
+    if config.settings.get("LOGIN_INTERNAL_ONLY"):
+        _require_internal(request, "Password login")
     return kutils.get_token(username=creds.username, password=creds.password)
 
 
-@router.post("/mtm")
+@router.post(
+    "/mtm",
+    summary="Machine-to-machine login (platform services, in-cluster only)",
+    description=(
+        "A trusted platform service proves its own Keycloak client secret and "
+        "gets back a token for its own client. Refused when the request came "
+        "through the public ingress (MTM_INTERNAL_ONLY) and absent when "
+        "MTM_ENABLED is false."
+    ),
+)
 @render()
 def mtm_login(request: Request, creds: MTMSchema):
+    from main import config
+
+    if not config.settings.get("MTM_ENABLED", True):
+        raise NotFoundError(detail="Not Found")
+    if config.settings.get("MTM_INTERNAL_ONLY", True):
+        _require_internal(request, "Machine login")
     return kutils.get_client_token(
         client_id=creds.client_id, client_secret=creds.client_secret
     )
