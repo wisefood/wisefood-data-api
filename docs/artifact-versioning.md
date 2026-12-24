@@ -104,7 +104,8 @@ service, `entities/guides.py:45-48,87-90`).
    guide's file can change without review.
 7. Robustness/security found on the way: non-Latin-1 download names 500
    (fixed here); artifacts of articles/FCTs/collections skip visibility checks
-   (not changed, §4); whole-file in-memory upload (not changed); `ArtifactSchema`
+   (not changed, §4); whole-file in-memory upload (fixed later: uploads now
+   stream from the spooled temp file, see §2.9); `ArtifactSchema`
    `extra="forbid"` makes schema additions a rolling-deploy hazard (§3.3).
 
 ---
@@ -173,25 +174,53 @@ service, `entities/guides.py:45-48,87-90`).
   now if the caller may (otherwise 403/409, and nothing is stored); `false` =
   always stage. Artifact metadata PATCH follows the published-guide rule as
   well (it changes what readers of that guide see).
-* A **brand-new artifact** (`POST /artifacts/upload` without `artifact_id`)
-  starts with version 1 active, whatever the parent state — there is nothing
-  else to serve, and this is today's behaviour.
+* A **brand-new artifact** (`POST /artifacts/upload` without `artifact_id`,
+  or `POST /artifacts`) starts with version 1 active — there is nothing else to
+  serve. Because attaching it changes what the parent serves, it follows the
+  same table: on a draft parent admin or expert; on a reviewed/active parent
+  **admin only** (403 for experts, who can upload a new version of the existing
+  artifact for an admin to activate); on a published guide **refused** (409).
+  Without this, an expert could replace a reviewed or published file in two
+  calls — upload a new artifact, delete the old one (on a textbook: delete,
+  then upload) — and the activation rule would mean nothing.
 
 ### 2.3 Deletion
 
 * `DELETE /artifacts/{id}/versions/{n}` soft-deletes a version (status
   `deleted`, object kept). **Deleting the active version is refused (409)**:
   activate another first. `?purge=true` (admin only) also removes the object
-  and leaves a `purged` tombstone.
+  and leaves a `purged` tombstone. A version stuck in `pending` (an upload that
+  died after writing its object) can be deleted or purged once it is older than
+  30 minutes. Deleting non-active versions does not change what the parent
+  serves, so it needs no parent-state check.
+* Version delete is **serialized with activation** on the artifact document:
+  the version is marked `deleted` first, then the artifact is written
+  conditionally on the state in which the version was seen inactive. If an
+  activation of that same version won the race, the mark is undone and the
+  delete gets a 409; if the delete won, the activation's conditional write
+  fails with a 409. A purge removes the object only after that commit. So
+  `active_version` never points at a deleted or purged version.
 * `DELETE /artifacts/{id}` (existing route) becomes a **soft delete**: the
   artifact gets `status: deleted` + `deleted_at/by`, disappears from every read
   and from its parent (`fetch` filters `NOT status:deleted`; the textbook
   one-file rule ignores deleted artifacts, so a fresh upload still works), its
   objects and versions are kept, history records `artifact_deleted`. Textbook
   passages of that artifact are still deleted, as today (they are derived and
-  can be re-extracted). Parent cascades (guide/textbook delete) now soft-delete
-  too. `?purge=true` (admin only) removes every object of every version (and the
-  legacy object), marks versions `purged` and records `artifact_purged`.
+  can be re-extracted). Deleting an artifact changes what the parent serves, so
+  it follows the §2.2 table (admin only on reviewed/active parents, refused on a
+  published guide). Parent cascades (guide/textbook delete) soft-delete too and
+  record who deleted the parent; they skip the table, because the parent's own
+  delete rules already applied. `?purge=true` (admin only) removes every object
+  of every version (and the legacy object), marks versions `purged` (an
+  unmigrated artifact gets a `purged` v1 tombstone) and records
+  `artifact_purged`.
+* Purge and a concurrent upload: the artifact is marked deleted before any
+  file is removed, every version's `purged` status is written conditionally
+  (the removal is repeated if the version changed), purge lists versions again
+  after a pass, and an upload moves its version out of `pending` only with a
+  conditional write — if a purge got there first, or the artifact is found
+  purged when the upload records it, the upload removes its own object and
+  answers 404. A purged artifact's file cannot come back.
 * The event log itself is never deleted by the API: it holds no file content
   and is the audit trail. (If a record ever has to be erased for legal reasons
   it is a manual delete-by-query on `artifact_versions` / `artifact_events` by
@@ -272,19 +301,22 @@ All under `/api/v1/artifacts`. Responses use the usual `{help, success, result}`
 | `GET /{id}` | any (visibility) | unchanged; now includes `active_version`, `latest_version`, `sha256`, `content_type`, `original_filename` |
 | `GET /{id}/download[?version=n]` | any (visibility; non-active versions admin/expert) | active by default; version headers |
 | `GET /{id}/presign[?version=n]` | same | adds `version`, `sha256` |
-| `POST /upload` | admin, expert | unchanged for a new artifact (v1 active); **optional form field `artifact_id`** uploads a new version of that artifact instead (plus optional `change_note`, `activate`), returning the artifact |
+| `POST /upload` | admin, expert (+ parent rules for a new artifact) | unchanged for a new artifact (v1 active); **optional form field `artifact_id`** uploads a new version of that artifact instead (plus optional `change_note`, `activate`), returning the artifact |
 | `POST /{id}/versions` | admin, expert | multipart: `file`, `change_note?`, `source?` (`upload`/`import`), `source_url?`, `derived_from_version?`, `derived_from_source?`, `activate?` → `{artifact, version, activated, policy, parent_state, derived}` |
 | `GET /{id}/versions` | admin, expert | all versions (incl. deleted/purged tombstones), `is_active` flag |
 | `GET /{id}/versions/{n}` | admin, expert | one version |
 | `POST /{id}/versions/{n}/activate` | admin, expert (+ parent rules) | body `{note?}` → `{artifact, changed, previous_version, derived}` |
 | `DELETE /{id}/versions/{n}[?purge=true]` | admin, expert; purge admin | soft delete / purge a non-active version |
-| `GET /{id}/history?limit&offset` | admin, expert | newest first; works for deleted artifacts |
+| `GET /{id}/history?limit&offset` | admin, expert | newest first; works for deleted artifacts; `offset + limit` ≤ 10 000 (422 beyond) |
 | `GET /{id}/derived` | admin, expert | passages cut from the active vs other versions; guideline refs by version and the guidelines citing another version |
 | `PATCH /{id}` | admin, expert | **now implemented**: `title`, `description`, `language`; `file_type` is accepted (the console always sends it) but only changes artifacts without a stored file — otherwise it follows the file and changes by uploading a version. Records `metadata_updated` with before/after; returns the artifact; refused on a published guide |
-| `DELETE /{id}[?purge=true]` | admin, expert; purge admin | soft delete / purge |
+| `DELETE /{id}[?purge=true]` | admin, expert (+ parent rules); purge admin | soft delete / purge |
 
 Backward compatibility: existing routes keep their paths, parameters and
-response shapes; the artifact document only gains optional fields.
+response shapes; the artifact document only gains optional fields. All write
+routes check the token with Keycloak as well as locally (revoked sessions are
+refused), like the other routers' writes; reads stay local. A blank `file_type`
+in a PATCH means "unset" (the console sends its emptied text field).
 
 ### 2.7 Migration / backfill
 
@@ -316,23 +348,72 @@ the same env vars as the service, does not import the app):
   (nothing is written by a read), and the first new-version upload **adopts**
   it as a stored v1 on the spot (no checksum; the migration fills it later).
 
-### 2.8 Deploy order and live-system risk
+### 2.8 Deploy order, rollout and rollback
 
-1. Deploy the new image. On startup it creates `artifact_versions` /
-   `artifact_events` and adds the new top-level fields to `artifacts` and
-   `textbook_passages`, and `artifact_version` inside the nested
+1. Deploy the new image. On startup it creates `artifact_versions`,
+   `artifact_events` and `catalog_markers`, adds the new top-level fields to
+   `artifacts` and `textbook_passages`, and `artifact_version` inside the nested
    `guidelines.source_refs` (startup mapping sync now recurses into existing
-   object/nested fields; it still never changes a field's type).
-2. Then run the migration (dry run, read the report, `--apply`).
-3. **Rolling-deploy hazard:** old pods validate artifact, passage and guideline
-   documents with `extra="forbid"` schemas, so a document written by a new pod
-   (new fields) makes an old pod fail reads of the parent (500) until it is
-   replaced. The catalog runs one replica with the default RollingUpdate, so the
-   overlap is the few seconds both pods run; avoid artifact/passage/guideline
-   writes during the rollout (or use `strategy: Recreate` for this deploy), and
-   run the migration only after the old pod is gone. Rolling back to the old
-   image after new-style writes has the same problem: if a rollback is needed,
-   the fields must be removed first (or the old image patched to ignore them).
+   object/nested fields; it still never changes a field's type). Each new pod
+   then keeps a heartbeat document fresh (`catalog_markers/artifact-versioning`:
+   `started_at`, `heartbeat_at`, every 60 s; `src/deployment_marker.py`).
+2. Then run the migration (dry run, read the report, `--apply`). It **refuses
+   to write unless the new code is the code serving**: the heartbeat must be
+   fresh (not older than 3 minutes: otherwise no new pod is running — never
+   deployed, or rolled back) and the current run of new pods must have started
+   at least 15 minutes ago (otherwise a rolling update may still have an old pod
+   serving). `--confirm-no-old-pods` skips only the second check, after
+   `kubectl rollout status` says the rollout is complete. Mapping fields alone
+   could not tell: they appear when the first new pod starts and stay after a
+   rollback.
+
+**Rollout hazard.** Old pods validate artifact, passage and guideline documents
+with `extra="forbid"` schemas, so a document written by a new pod (new fields)
+makes an old pod fail reads of its parent (500) until it is replaced, and an
+old pod's writes during the overlap are the old kind (hard deletes, unversioned
+uploads). The catalog runs one replica with the default RollingUpdate, so the
+overlap is the seconds both pods run. **Recommended for this release:
+`strategy: Recreate`** (a few seconds of downtime, no overlap); otherwise avoid
+console edits of artifacts, passages and guidelines during the rollout.
+
+**Rollback is not "strip the new fields".** The old image has no notion of a
+soft-deleted artifact (no `status` filter in `fetch`/`get`, no versions), so:
+
+- Soft-deleted artifacts **reappear** on the old image — without their
+  textbook passages, which were deleted with them — and a textbook that went
+  through delete-then-upload shows two artifacts, after which the old one-file
+  rule refuses every upload to it.
+- The old image's `DELETE` and its guide/textbook cascades hard-delete the
+  artifact document and remove only the object in `file_s3_url`: the other
+  versions' objects and the `artifact_versions` / `artifact_events` documents
+  stay behind as orphans. The same happens for deletes by an old pod during a
+  rolling-update overlap.
+- The old image cannot read documents with the new fields at all.
+
+So a rollback needs a **patched old image**: `extra="ignore"` on
+`ArtifactSchema`, `TextbookPassageSchema`, `GuidelineSourceReferenceSchema`,
+**and** `NOT status:deleted` in `Artifact.fetch`/`get` and in the textbook
+one-file rule. Before switching, purge (or hard-delete) the soft-deleted
+artifacts you do not want back — `DELETE /api/v1/artifacts/{id}?purge=true` per
+artifact while the new image still runs; list them with an ES query on
+`artifacts` for `status:deleted`. After rolling forward again, reconcile
+orphans: `artifact_versions` documents whose `artifact_id` has no `artifacts`
+document belong to artifacts the old image hard-deleted; their objects can be
+removed and the documents marked `purged`. The migration refuses to run while
+the old image serves (stale heartbeat), so it cannot widen the problem.
+
+### 2.9 Upload streaming and body caps
+
+Uploads are never read into memory as one bytes object. The multipart parser
+spools each part to a temporary file; the route hashes it in 1 MiB chunks
+(sha256 and size in one pass, off the event loop), rewinds it and hands the file
+object to MinIO, so a 1 GiB upload costs disk, not RAM, and does not block the
+event loop. An ASGI middleware (`src/body_limit.py`) caps request bodies
+before FastAPI reads them: 1 GiB + 1 MiB for `POST` under `/api/v1/artifacts`,
+32 MiB elsewhere (`MAX_UPLOAD_BODY_BYTES`, `MAX_REQUEST_BODY_BYTES`), with a
+413 — a declared `Content-Length` is refused at once, a chunked body when it
+crosses the cap. Downloads stream the object and give its connection back to
+the pool (`release_conn()`) when the response ends.
 
 ---
 
@@ -404,11 +485,14 @@ mappings before it is written. See §2.8 for the old-pod hazard.
   change is required.
 * **Retrieval** (FoodChat/FoodScholar QA reading textbook passages): prefer
   non-stale passages, or surface staleness.
-* **Policy decisions left open** (unchanged behaviour, flagged by the audit):
-  should deleting an artifact of a published guide be refused like other
-  mutations? should artifacts of unpublished articles/FCTs/collections be
-  hidden from non-privileged readers (today they are not)? should uploads
-  stream instead of being read into memory?
+* **Policy decision left open** (unchanged behaviour, flagged by the audit):
+  should artifacts of unpublished articles/FCTs/collections be hidden from
+  non-privileged readers (today they are not)? (Deleting an artifact of a
+  published guide is now refused, and uploads now stream; see §2.3, §2.9.)
+* **`wisefood-client`**: passage `save()` may send the catalog's read-only
+  version fields back; the catalog now accepts and ignores them, but adding
+  `artifact_version`, `stale`, `stale_since`, `stale_reason` to the client's
+  `IMMUTABLE_FIELDS` is cleaner.
 * **Optional purge job**: purge `deleted` versions / artifacts older than N days
   (`DELETE …?purge=true` per artifact, or a script over `artifact_versions`
   where `status=deleted`), and mark `pending` versions older than an hour as
@@ -434,12 +518,15 @@ mappings before it is written. See §2.8 for the old-pod hazard.
 | `src/main.py` | CORS: `PATCH` allowed; version headers exposed |
 | `scripts/migrate_artifact_versions.py` (new), `Dockerfile` | the migration; `scripts/` shipped in the image |
 | `scripts/check_mapping_sync.py` (new) | read-only pre-deploy report of the indices startup will create and the mapping properties it will push |
+| `src/deployment_marker.py` (new), `src/main.py` | the heartbeat that tells the migration the new code is serving and settled |
+| `src/body_limit.py` (new), `src/main.py` | request-body caps (413) before FastAPI reads a body |
+| `src/entity.py`, `src/routers/guides.py`, `src/routers/textbooks.py` | parent deletes pass the actor into the artifact cascade |
 | `tests/catalog_fakes.py` (new) | in-memory ES (conditional writes, create conflicts, DSL/fq subset) and MinIO, module stubs |
-| `tests/test_artifact_versioning_rules.py`, `test_artifact_versions_service.py`, `test_artifact_versions_api.py`, `test_artifact_migration.py` (new) | 95 tests |
+| `tests/test_artifact_versioning_rules.py`, `test_artifact_versions_service.py`, `test_artifact_versions_api.py`, `test_artifact_migration.py`, `test_artifact_review_fixes.py` (new) | 127 tests |
 
 ### 5.2 Tests
 
-`python -m pytest -q` → 186 passed, 2 failed. The two failures are
+`python -m pytest -q` → 218 passed, 2 failed. The two failures are
 `tests/test_embedding_worker_resilience.py` and fail identically on
 `origin/main` (`ebb07dc`) in this environment: importing
 `sentence_transformers` raises `TypeError: 'NoneType' object is not
@@ -470,31 +557,55 @@ clobbering it, and fills checksums of adopted versions; the mapping-sync
 check writes nothing and reports new indices and missing nested sub-properties,
 and its index list matches the service's.
 
+Review fixes (`test_artifact_review_fixes.py`, the reviewer's scenarios
+ported as assertions): an expert can neither attach a new file to nor remove
+one from a reviewed/active guide or textbook, nobody can on a published guide,
+draft parents are unchanged, and a textbook delete still cascades and records
+its actor; a purge inside an activation leaves v1 active and the activation
+refused, an activation inside a delete wins and the delete is undone with the
+file intact; a purge during an upload (while the object is written, or after
+the version is recorded) leaves the version purged and no object; the
+migration refuses mid-rollout (unless confirmed), after a rollback (even if
+confirmed) and before the new code ever started, its dry run downloads
+nothing, `--limit` caps the checksum pass, a missing object is noted on v1;
+`file_url` follows the active version both ways; downloads use the served
+file's extension; a purged unmigrated artifact lists a purged v1; a stale
+`pending` version can be purged; a blank `file_type` is accepted; a passage
+PATCH ignores the read-only version fields; a revoked token cannot write
+(reads stay local); history offsets are bounded; a 3 MiB upload streams to
+storage with the right checksum; body caps answer 413 (declared and chunked);
+downloads release their connection.
+
 ### 5.3 Operational steps
 
 0. Before deploying, see what startup will change in the live mappings
    (read-only; from a checkout of this branch with ES reachable, e.g. a
    port-forward): `ELASTIC_HOST=http://localhost:9200 python scripts/check_mapping_sync.py`.
-   Expected: `create` = `artifact_versions`, `artifact_events`; `push` = the new
+   Expected: `create` = `artifact_versions`, `artifact_events`,
+   `catalog_markers`; `push` = the new
    `artifacts` and `textbook_passages` fields and
    `guidelines.source_refs.artifact_version` — plus any older sub-properties
    that earlier releases declared but never reached the live index (startup
    now pushes those too; review them).
 1. Build and deploy the image the usual way (it now contains `scripts/`).
-   Prefer a moment without console edits; with one replica the old/new
-   overlap is short (§2.8). Startup creates `artifact_versions` and
+   Prefer `strategy: Recreate` for this release, or at least a moment without
+   console edits (§2.8). Startup creates `artifact_versions` and
    `artifact_events` and adds the new fields; check the log line
    "Added N mapping field(s) to existing index …" for `artifacts`,
    `textbook_passages` and `guidelines`.
 2. Dry run in the pod:
    `kubectl exec deploy/data-catalog -- python /app/scripts/migrate_artifact_versions.py --dry-run`
-   (add `--context`/`-n` for the cluster). Read `would_migrate`,
-   `object_missing`, `size_mismatch`, `preflight_problems`.
-3. Apply: same with `--apply`. Re-running is harmless. The exit code is 1 if it
-   refused or hit errors; the JSON summary lists them.
+   (add `--context`/`-n` for the cluster). It only stats objects (no download;
+   `--hash-in-dry-run` to hash too). Read `would_migrate`, `object_missing`,
+   `size_mismatch`, `preflight_problems`.
+3. Apply: same with `--apply`, once the rollout has settled (15 minutes after
+   the new pods started, or `--confirm-no-old-pods` after `kubectl rollout
+   status`). It refuses while the heartbeat is missing or stale. `--limit N`
+   bounds both passes for a trial run. Re-running is harmless. The exit code is
+   1 if it refused or hit errors; the JSON summary lists them.
 4. Spot-check one guide and one textbook in the console (artifacts still
    download) and `GET /api/v1/artifacts/{id}/versions` for a migrated id.
 
-Rollback: the old image cannot read artifact/passage/guideline documents that
-carry the new fields (its schemas forbid extra fields). Before rolling back
-after writes, remove those fields or ship an old image with `extra="ignore"`.
+Rollback: see §2.8 — it needs a patched old image (ignore extra fields *and*
+filter soft-deleted artifacts) and a decision about soft-deleted artifacts;
+removing the fields is not enough.
