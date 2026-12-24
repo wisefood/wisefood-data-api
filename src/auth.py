@@ -381,3 +381,28 @@ def auth(
     # route of every router declares the roles it needs.
     dependency.required_roles = tuple(required)
     return dependency
+
+
+def optional_auth() -> Callable[..., Optional[Dict[str, Any]]]:
+    """
+    The verified claims when a valid bearer token is sent, otherwise None.
+
+    For routes that answer everyone but tell signed-in staff more. A missing,
+    malformed or invalid token is simply anonymous — never an error.
+    """
+
+    async def dependency(
+        request: Request,
+        authorization: Optional[str] = Header(None, alias="Authorization"),
+    ) -> Optional[Dict[str, Any]]:
+        try:
+            token = _get_token_from_request(request, authorization, None)
+            return await api_verify_token(token)
+        except APIException:
+            return None
+
+    return dependency
+
+
+def has_any_role(claims: Optional[Dict[str, Any]], roles: Iterable[str]) -> bool:
+    return bool(claims) and bool(set(_extract_roles(claims)) & {r.lower() for r in roles})
