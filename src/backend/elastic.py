@@ -15,8 +15,12 @@ from es_schema import (
     organization_index,
     person_index,
     artifact_index,
+    artifact_version_index,
+    artifact_event_index,
+    catalog_marker_index,
     fctable_index,
-    rag_chunk_index
+    rag_chunk_index,
+    missing_mapping_properties,
 )
 from schemas import SearchSchema
 from exceptions import InvalidError
@@ -50,6 +54,9 @@ INDEX_BUILDERS = {
     "textbooks": textbook_index,
     "textbook_passages": textbook_passage_index,
     "artifacts": artifact_index,
+    "artifact_versions": artifact_version_index,
+    "artifact_events": artifact_event_index,
+    "catalog_markers": catalog_marker_index,
     "articles": article_index,
     "organizations": organization_index,
     "persons": person_index,
@@ -180,9 +187,10 @@ class ElasticsearchClientSingleton:
         silently matches nothing — a type that then cannot be corrected without
         a full reindex.
 
-        Only *new* top-level properties are pushed. Changing the type of an
-        existing field is not something ES allows in place, so those are left
-        alone (and logged) rather than attempted.
+        New properties are pushed, including new sub-properties of existing
+        object and nested fields (``missing_mapping_properties``). Changing the
+        type of an existing field is not something ES allows in place, so those
+        are left alone rather than attempted.
         """
         desired = ((body.get("mappings") or {}).get("properties")) or {}
         if not desired:
@@ -199,11 +207,7 @@ class ElasticsearchClientSingleton:
             logger.warning("Could not read mapping for %s", name, exc_info=True)
             return
 
-        missing = {
-            field: definition
-            for field, definition in desired.items()
-            if field not in live
-        }
+        missing = missing_mapping_properties(desired, live)
         if not missing:
             return
 

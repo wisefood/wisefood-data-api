@@ -116,4 +116,4 @@ def api_patch_guide(request: Request, urn: str, g: GuideUpdateSchema):
 )
 @render()
 def api_delete_guide(request: Request, urn: str):
-    return GUIDE.delete_entity(urn)
+    return GUIDE.delete_entity(urn, actor=kutils.current_user(request))

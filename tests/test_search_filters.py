@@ -189,6 +189,20 @@ class ElasticsearchBodyTest(unittest.TestCase):
     def setUp(self):
         from backend.elastic import ELASTIC_CLIENT
 
+        if not hasattr(ELASTIC_CLIENT, "_client"):
+            # Another test module (tests/catalog_fakes.py) installed an in-memory
+            # backend.elastic first; these tests need the real wrapper's body.
+            import importlib.util
+            import pathlib
+
+            path = pathlib.Path(__file__).resolve().parents[1] / "src" / "backend" / "elastic.py"
+            spec = importlib.util.spec_from_file_location("backend._elastic_real", path)
+            real = importlib.util.module_from_spec(spec)
+            # The module builds its singleton (and bootstraps indices) on import:
+            # give it a mock client class so nothing connects.
+            with mock.patch("elasticsearch.Elasticsearch", mock.MagicMock()):
+                spec.loader.exec_module(real)
+            ELASTIC_CLIENT = real.ELASTIC_CLIENT
         self.es = ELASTIC_CLIENT
         self.fake = mock.MagicMock()
         self.fake.search.return_value = {

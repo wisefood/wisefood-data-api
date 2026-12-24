@@ -38,6 +38,11 @@ async def lifespan(app: FastAPI):
         name="embedding-worker",
     )
     worker_thread.start()
+    # Tells the artifact-versions migration that this code is serving.
+    from deployment_marker import start_heartbeat
+    from backend.elastic import ELASTIC_CLIENT
+
+    start_heartbeat(lambda: ELASTIC_CLIENT.client, _worker_stop_event)
     try:
         yield
     finally:
@@ -54,6 +59,12 @@ api = FastAPI(
     **docs_routes(config.settings),
 )
 
+# Cap request bodies before FastAPI reads them (see body_limit.py). Added
+# before CORS, so CORS wraps it and a 413 still carries CORS headers.
+from body_limit import BodySizeLimitMiddleware  # noqa: E402
+
+api.add_middleware(BodySizeLimitMiddleware)
+
 api.add_middleware(
     CORSMiddleware,
     # CORS_ORIGINS; the production UI is same-origin and needs none. A
@@ -63,7 +74,15 @@ api.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
-    expose_headers=["Content-Length", "X-Request-Id"],
+    # The artifact download names the version it served and its checksum.
+    expose_headers=[
+        "Content-Length",
+        "X-Request-Id",
+        "Content-Disposition",
+        "ETag",
+        "X-Artifact-Version",
+        "X-Artifact-Sha256",
+    ],
 )
 
 # Adopt the caller's X-Request-Id (or mint one). Added last, so it sits

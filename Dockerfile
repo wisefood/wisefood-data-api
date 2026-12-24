@@ -22,6 +22,9 @@ ENV HOME=/home/app \
     HF_HOME=/home/app/.cache/huggingface
 
 COPY ./src /app/src
+# Operational scripts (e.g. the artifact-versions migration), run with
+# `kubectl exec` so they use the pod's own ES/MinIO environment.
+COPY ./scripts /app/scripts
 
 USER 10001
 
