@@ -7,6 +7,11 @@ from entities.organizations import ORGANIZATION
 
 router = APIRouter(prefix="/api/v1/organizations", tags=["Organization Management Operations"])
 
+# Guides and guidelines reference organizations, so changing one changes what
+# those records say. Reads stay open to anyone signed in; writes are for
+# editors, as with guides (they used to check only for a valid token).
+EDITOR_ROLES = ("admin", "expert")
+
 
 @router.get(
     "",
@@ -38,13 +43,16 @@ def api_get_organization_by_urn(request: Request, urn: str):
 
 @router.post(
     "",
-    dependencies=[Depends(auth())],
     summary="Create a new organization",
-    description="Create a new organization in the database."
+    description="Create a new organization in the database. Admin or expert."
 )
 @render()
-def api_create_organization(request: Request, o: OrganizationCreationSchema):
-    return ORGANIZATION.create_entity(spec=o.model_dump(mode="json"), creator=None)
+def api_create_organization(
+    request: Request,
+    o: OrganizationCreationSchema,
+    viewer: dict = Depends(auth(EDITOR_ROLES)),
+):
+    return ORGANIZATION.create_entity(spec=o.model_dump(mode="json"), creator=viewer)
 
 @router.post(
     "/search",
@@ -58,9 +66,15 @@ def api_search_organizations(request: Request, q: SearchSchema):
 
 
 @router.patch("/{urn}",
-              dependencies=[Depends(auth())],
               summary="Update an existing organization",
-              description="Partially update an existing organization in the database.")
+              description="Partially update an existing organization in the database. Admin or expert.")
 @render()
-def api_patch_organization(request: Request, urn: str, o: OrganizationUpdateSchema):
-    return ORGANIZATION.patch_entity(urn=urn, spec=o.model_dump(mode="json", exclude_unset=True))
+def api_patch_organization(
+    request: Request,
+    urn: str,
+    o: OrganizationUpdateSchema,
+    viewer: dict = Depends(auth(EDITOR_ROLES)),
+):
+    return ORGANIZATION.patch_entity(
+        urn=urn, spec=o.model_dump(mode="json", exclude_unset=True), actor=viewer
+    )

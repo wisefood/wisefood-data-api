@@ -2603,6 +2603,8 @@ class FoodCompositionTableUpdateSchema(BaseModel):
     license: Optional[LicenseId] = None
     language: Optional[Iso639_1] = None
     region: Optional[NonEmptyStr] = None
+    # DELETE marks a table `deleted`; setting any other status restores it.
+    status: Optional[Status] = None
 
     @field_validator("tags")
     @classmethod

@@ -86,6 +86,21 @@ def extract_roles(claims: Dict[str, Any] | None) -> set[str]:
     return {role for role in roles if role}
 
 
+def require_roles(
+    actor: Dict[str, Any] | None, allowed: Iterable[str], action: str
+) -> None:
+    """
+    Entity-layer authorization: raise unless `actor` holds one of `allowed`.
+
+    The routes already check the same roles; this keeps an entity method from
+    being a write path for anyone if it is ever called from somewhere else.
+    """
+    from exceptions import AuthorizationError
+
+    if not (extract_roles(actor) & {r.lower() for r in allowed}):
+        raise AuthorizationError(detail=f"Insufficient permissions to {action}")
+
+
 def can_view_unapproved_catalog(claims: Dict[str, Any] | None) -> bool:
     """Return whether the caller may bypass public catalog visibility filters."""
     return bool(extract_roles(claims) & PRIVILEGED_CATALOG_ROLES)

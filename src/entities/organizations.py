@@ -26,8 +26,12 @@ from schemas import (
 )
 
 from entity import Entity
+from catalog_access import require_roles
 
 logger = logging.getLogger(__name__)
+
+# Who may change an organization (the routes check the same).
+EDITOR_ROLES = ("admin", "expert")
 
 
 class Organization(Entity):
@@ -49,6 +53,7 @@ class Organization(Entity):
 
     def create(self, spec: OrganizationCreationSchema, creator=None) -> Dict[str, Any]:
         """Create a new organization."""
+        require_roles(creator, EDITOR_ROLES, "create an organization")
         try:
             org_data = self.creation_schema.model_validate(spec)
         except Exception as e:
@@ -70,6 +75,10 @@ class Organization(Entity):
             )
         except Exception as e:
             raise InternalError(f"Failed to create organization: {e}")
+
+    def patch_entity(self, urn: str, spec, actor: Optional[dict] = None) -> Dict[str, Any]:
+        require_roles(actor, EDITOR_ROLES, "change an organization")
+        return super().patch_entity(urn, spec)
 
     def patch(self, urn: str, spec: OrganizationUpdateSchema) -> Dict[str, Any]:
         """Partially update an existing organization."""
