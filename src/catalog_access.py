@@ -25,20 +25,36 @@ EXCLUDE_HIDDEN_READER_FILTER = "NOT reader_visibility:hidden"
 EXPERT_READER_LEVELS = frozenset({"expert"})
 
 
+def _settings() -> Dict[str, Any]:
+    try:
+        from main import config
+
+        return config.settings
+    except Exception:  # pragma: no cover - only outside the service
+        return {}
+
+
 def extract_roles(claims: Dict[str, Any] | None) -> set[str]:
-    """Collect normalized roles from JWT claims across realm and client scopes."""
+    """
+    The roles this catalog honours, normalized.
+
+    Realm roles, plus client roles of THIS API's client (KEYCLOAK_CLIENT_ID)
+    only. Client roles of any other client are ignored: a role named `admin`
+    or `expert` on some unrelated client of the realm (MinIO, an app client)
+    used to grant catalog writes.
+    """
     if not claims:
         return set()
 
+    settings = _settings()
     roles = set()
     realm_access = claims.get("realm_access") or {}
     roles.update(str(role).strip().lower() for role in (realm_access.get("roles") or []))
 
+    client_id = settings.get("KEYCLOAK_CLIENT_ID") or "wisefood-api"
     resource_access = claims.get("resource_access") or {}
-    for client_access in resource_access.values():
-        roles.update(
-            str(role).strip().lower() for role in (client_access.get("roles") or [])
-        )
+    own_client = resource_access.get(client_id) or {}
+    roles.update(str(role).strip().lower() for role in (own_client.get("roles") or []))
 
     return {role for role in roles if role}
 
