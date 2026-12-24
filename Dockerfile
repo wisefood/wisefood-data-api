@@ -16,10 +16,20 @@ RUN pip install --no-cache-dir \
     --extra-index-url https://pypi.org/simple \
     -r requirements.txt
 
+# The service runs as an unprivileged user (uid 10001), not root.
+RUN useradd --uid 10001 --create-home --home-dir /home/app --shell /usr/sbin/nologin app
+ENV HOME=/home/app \
+    HF_HOME=/home/app/.cache/huggingface
+
 COPY ./src /app/src
 
-# Optional: pre-download the embedding model at build time (off by default).
-ARG PRELOAD_EMBEDDING_MODEL=false
+USER 10001
+
+# Bake the embedding model into the image (on by default). Without it every
+# pod start downloads it from Hugging Face, so a restart depends on an outside
+# service being reachable and writes ~90 MB into the container filesystem.
+# Build with --build-arg PRELOAD_EMBEDDING_MODEL=false to skip.
+ARG PRELOAD_EMBEDDING_MODEL=true
 RUN if [ "${PRELOAD_EMBEDDING_MODEL}" = "true" ]; then \
       python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')"; \
     fi
