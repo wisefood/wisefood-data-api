@@ -166,9 +166,22 @@ service, `entities/guides.py:45-48,87-90`).
 
   | Parent state | Upload of a new version | Activation |
   | --- | --- | --- |
-  | **draft** — not verified and not active, or a parent without editorial state | becomes active automatically | admin or expert |
-  | **live** — `review_status=verified` or `status=active` (`catalog_access.is_approved_or_active`) | **staged** (not active) unless `activate=true` and the caller may activate | **admin only** — mirrors `ADMIN_ACTIVATION_ROLES` (`entities/guides.py:45-48`): an expert curates, an admin decides unreviewed content goes into service. A new file is unreviewed content; swapping it under a verified/active record would silently put it in front of FoodChat, FoodScholar and readers. |
-  | **published guide** — guide with `status=active` and `visibility=public` | staged | **refused (409)** for everyone: "Published guides cannot be modified. Unpublish the guide first." — the same rule guide PATCH/DELETE apply (`entities/guides.py:186-190`). |
+  | **draft** — a guide or textbook whose `review_status` is not `verified`, and **every article, FCT, collection or organization** | becomes active automatically | admin or expert |
+  | **live** — a guide or textbook with `review_status=verified` | **staged** (not active) unless `activate=true` and the caller may activate | **admin only** — mirrors `ADMIN_ACTIVATION_ROLES` (`entities/guides.py:45-48`): an expert curates, an admin decides unreviewed content goes into service. A new file is unreviewed content; swapping it under a verified record would silently put it in front of FoodChat, FoodScholar and readers. |
+  | **published guide** — a verified guide with `status=active` and `visibility=public` | staged | **refused (409)** for everyone: "Published guides cannot be modified. Unpublish the guide first." — the same rule guide PATCH/DELETE apply (`entities/guides.py:186-190`). |
+
+  The state is keyed on **review**, never on `status` alone: `status: active`
+  is the schema default for guides, articles, FCTs and collections and says
+  nothing about review. Only guides and textbooks have an editorial review
+  workflow, so only they are gated; for every other parent type experts keep
+  attaching, activating and removing files as before. An internally activated
+  but unverified guide (an admin's override) counts as draft.
+
+  Who is affected (read-only counts to run before release; there was no
+  catalog dump to count from here):
+  `GET guides/_count?q=review_status:verified AND status:active AND visibility:public`
+  (published), `GET guides/_count?q=review_status:verified` and
+  `GET textbooks/_count?q=review_status:verified` (live, published included).
 
   `activate` on upload is tri-state: absent = the table above; `true` = activate
   now if the caller may (otherwise 403/409, and nothing is stored); `false` =
@@ -191,14 +204,19 @@ service, `entities/guides.py:45-48,87-90`).
   activate another first. `?purge=true` (admin only) also removes the object
   and leaves a `purged` tombstone. A version stuck in `pending` (an upload that
   died after writing its object) can be deleted or purged once it is older than
-  30 minutes. Deleting non-active versions does not change what the parent
-  serves, so it needs no parent-state check.
+  30 minutes. A soft delete never removes a file: if that upload was in fact
+  still running, it finishes into the deleted version (its file kept) and gets
+  a 409; only a purge removes files. Deleting non-active versions does not
+  change what the parent serves, so it needs no parent-state check.
 * Version delete is **serialized with activation** on the artifact document:
   the version is marked `deleted` first, then the artifact is written
   conditionally on the state in which the version was seen inactive. If an
   activation of that same version won the race, the mark is undone and the
   delete gets a 409; if the delete won, the activation's conditional write
-  fails with a 409. A purge removes the object only after that commit. So
+  fails with a 409. An unrelated concurrent artifact write (a title edit,
+  another upload) only makes the delete re-read and retry its commit; the
+  history event is always written, with the version's status from before the
+  call. A purge removes the object only after that commit. So
   `active_version` never points at a deleted or purged version.
 * `DELETE /artifacts/{id}` (existing route) becomes a **soft delete**: the
   artifact gets `status: deleted` + `deleted_at/by`, disappears from every read
@@ -362,10 +380,24 @@ the same env vars as the service, does not import the app):
    fresh (not older than 3 minutes: otherwise no new pod is running — never
    deployed, or rolled back) and the current run of new pods must have started
    at least 15 minutes ago (otherwise a rolling update may still have an old pod
-   serving). `--confirm-no-old-pods` skips only the second check, after
-   `kubectl rollout status` says the rollout is complete. Mapping fields alone
-   could not tell: they appear when the first new pod starts and stay after a
-   rollback.
+   serving). `--confirm-no-old-pods` skips only the second check. During
+   `--apply` the heartbeat is checked again every 25 artifacts or 60 s, and the
+   run stops (`aborted` in the summary, exit 1) if it went stale. Mapping fields
+   alone could not tell: they appear when the first new pod starts and stay
+   after a rollback.
+
+   What the heartbeat cannot see: any process running this code against the
+   same ES keeps it fresh (a local run over a port-forward, a second
+   deployment); it stays fresh for up to 3 minutes after a rollback; and the
+   15-minute settle only covers a rolling update when new pods serve as soon
+   as they start — with readiness probes (the deployment change adds them) an
+   alive-but-unready new pod would heartbeat while the old pod still serves.
+   So the runbook prefers an **explicit `--confirm-no-old-pods` after
+   `kubectl get pods` shows only pods of the new image**, and treats the
+   settle wait as a fallback. The marker records the pod's image when the
+   deployment sets `CATALOG_IMAGE`, and the migration prints the marker, so
+   it can be compared with `kubectl get deploy data-catalog -o
+   jsonpath='{..image}'`.
 
 **Rollout hazard.** Old pods validate artifact, passage and guideline documents
 with `extra="forbid"` schemas, so a document written by a new pod (new fields)
@@ -409,10 +441,15 @@ spools each part to a temporary file; the route hashes it in 1 MiB chunks
 (sha256 and size in one pass, off the event loop), rewinds it and hands the file
 object to MinIO, so a 1 GiB upload costs disk, not RAM, and does not block the
 event loop. An ASGI middleware (`src/body_limit.py`) caps request bodies
-before FastAPI reads them: 1 GiB + 1 MiB for `POST` under `/api/v1/artifacts`,
-32 MiB elsewhere (`MAX_UPLOAD_BODY_BYTES`, `MAX_REQUEST_BODY_BYTES`), with a
-413 — a declared `Content-Length` is refused at once, a chunked body when it
-crosses the cap. Downloads stream the object and give its connection back to
+before FastAPI reads them (FastAPI parses a body before the token check):
+1 GiB + 1 MiB only for the two multipart upload routes, `POST
+/api/v1/artifacts/upload` and `POST /api/v1/artifacts/{id}/versions`, which
+also need an `Authorization: Bearer` header before any byte is read (401
+otherwise); 32 MiB for every other route, the JSON routes under
+`/api/v1/artifacts` included (`MAX_UPLOAD_BODY_BYTES`,
+`MAX_REQUEST_BODY_BYTES`). Over the cap: 413 — a declared `Content-Length` at
+once, a chunked body when it crosses the cap. The middleware sits inside CORS,
+so a browser sees the 413 rather than a CORS error. Downloads stream the object and give its connection back to
 the pool (`release_conn()`) when the response ends.
 
 ---
@@ -526,7 +563,7 @@ mappings before it is written. See §2.8 for the old-pod hazard.
 
 ### 5.2 Tests
 
-`python -m pytest -q` → 218 passed, 2 failed. The two failures are
+`python -m pytest -q` → 241 passed, 2 failed. The two failures are
 `tests/test_embedding_worker_resilience.py` and fail identically on
 `origin/main` (`ebb07dc`) in this environment: importing
 `sentence_transformers` raises `TypeError: 'NoneType' object is not
@@ -598,9 +635,12 @@ downloads release their connection.
    (add `--context`/`-n` for the cluster). It only stats objects (no download;
    `--hash-in-dry-run` to hash too). Read `would_migrate`, `object_missing`,
    `size_mismatch`, `preflight_problems`.
-3. Apply: same with `--apply`, once the rollout has settled (15 minutes after
-   the new pods started, or `--confirm-no-old-pods` after `kubectl rollout
-   status`). It refuses while the heartbeat is missing or stale. `--limit N`
+3. Apply: check that only new-image pods run (`kubectl get pods -l
+   app.kubernetes.io/component=data-catalog -o wide` and the image in
+   `kubectl get deploy data-catalog -o jsonpath='{..image}'`), then run with
+   `--apply --confirm-no-old-pods`. Without the flag it waits for 15 minutes
+   after the new pods started. It refuses while the heartbeat is missing or
+   stale, and stops mid-run if the heartbeat goes stale. `--limit N`
    bounds both passes for a trial run. Re-running is harmless. The exit code is
    1 if it refused or hit errors; the JSON summary lists them.
 4. Spot-check one guide and one textbook in the console (artifacts still

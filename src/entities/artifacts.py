@@ -948,13 +948,21 @@ class Artifact(Entity):
             self._transition_pending(artifact_id, number, VERSION_FAILED)
             raise InternalError(f"Failed to upload file to storage: {e}")
 
-        # pending -> available only if nothing touched the version meanwhile:
-        # a purge that ran while the object was being written has marked it
-        # purged, and must win — the object just written is removed again.
-        if not self._transition_pending(artifact_id, number, VERSION_AVAILABLE):
-            self._remove_objects([version_doc["file_s3_url"]])
-            raise NotFoundError(
-                f"Artifact {artifact_id} was deleted while version {number} was being uploaded."
+        # pending -> available only if nothing touched the version meanwhile.
+        # A purge that ran while the object was being written has marked it
+        # purged and must win: the object just written is removed again. A
+        # soft delete (of a version that looked stuck) keeps files, so the
+        # object stays with the deleted version.
+        moved, current_status = self._transition_pending(artifact_id, number, VERSION_AVAILABLE)
+        if not moved:
+            if current_status == VERSION_PURGED or current_status is None:
+                self._remove_objects([version_doc["file_s3_url"]])
+                raise NotFoundError(
+                    f"Artifact {artifact_id} was deleted while version {number} was being uploaded."
+                )
+            raise ConflictError(
+                f"Version {number} was {current_status} while it was being uploaded; "
+                "its file is kept with it."
             )
         version_doc["status"] = VERSION_AVAILABLE
 
@@ -1030,24 +1038,29 @@ class Artifact(Entity):
             "derived": derived,
         }
 
-    def _transition_pending(self, artifact_id: str, number: int, status: str) -> bool:
+    def _transition_pending(
+        self, artifact_id: str, number: int, status: str
+    ) -> Tuple[bool, Optional[str]]:
         """
-        Move a version out of `pending` with a conditional write. False when
-        it is no longer pending (a concurrent purge got there first).
+        Move a version out of `pending` with a conditional write. Returns
+        (moved, current status): not moved when it is no longer pending (a
+        concurrent purge or delete got there first), with what it is now.
         """
+        current: Optional[str] = None
         for _ in range(_WRITE_RETRIES):
             read = self.versions.read_version(artifact_id, number)
             if read is None:
-                return False
+                return False, None
             doc, seq_no, primary_term = read
-            if doc.get("status") != VERSION_PENDING:
-                return False
+            current = doc.get("status")
+            if current != VERSION_PENDING:
+                return False, current
             try:
                 self.versions.write_version({**doc, "status": status}, seq_no, primary_term)
-                return True
+                return True, status
             except StaleWrite:
                 continue
-        return False
+        return False, current
 
     def _abandon_upload_of_deleted_artifact(self, artifact_id: str, number: int) -> None:
         """
@@ -1198,54 +1211,65 @@ class Artifact(Entity):
         actor = actor_fields(principal)
         number = int(version)
 
+        status = None  # the version's status before this call touched it
+        original: Dict[str, Any] = {}
+        marked = False
+        doc: Dict[str, Any] = {}
         for _ in range(_WRITE_RETRIES):
             doc, seq_no, primary_term = self._read_live(artifact_id)
             if effective_active_version(doc) == number:
+                if marked:
+                    # An activation of this very version won: undo and refuse.
+                    self._restore_version_status(artifact_id, number, status, original)
+                    raise ConflictError(
+                        f"Version {number} was activated while it was being deleted."
+                    )
                 raise ConflictError(
                     f"Version {number} is the active version of artifact {artifact_id}; "
                     "activate another version before deleting it."
                 )
-            read = self.versions.read_version(artifact_id, number)
-            if read is None:
-                raise NotFoundError(f"Version {number} of artifact {artifact_id} not found.")
-            version_doc, v_seq, v_term = read
 
-            status = version_doc.get("status")
-            if status == VERSION_PURGED:
-                raise ConflictError(f"Version {number} has already been purged.")
-            if status == VERSION_PENDING and not is_pending_stale(version_doc):
-                raise ConflictError(f"Version {number} is still being uploaded.")
-            if status == VERSION_DELETED and not purge:
-                raise ConflictError(f"Version {number} is already deleted.")
+            if not marked:
+                read = self.versions.read_version(artifact_id, number)
+                if read is None:
+                    raise NotFoundError(f"Version {number} of artifact {artifact_id} not found.")
+                version_doc, v_seq, v_term = read
+                status = version_doc.get("status")
+                if status == VERSION_PURGED:
+                    raise ConflictError(f"Version {number} has already been purged.")
+                if status == VERSION_PENDING and not is_pending_stale(version_doc):
+                    raise ConflictError(f"Version {number} is still being uploaded.")
+                if status == VERSION_DELETED and not purge:
+                    raise ConflictError(f"Version {number} is already deleted.")
+                original = dict(version_doc)
+                try:
+                    self.versions.write_version(
+                        {
+                            **version_doc,
+                            "status": VERSION_DELETED,
+                            "deleted_at": version_doc.get("deleted_at") or now_iso(),
+                            "deleted_by": version_doc.get("deleted_by") or actor["actor"],
+                        },
+                        v_seq,
+                        v_term,
+                    )
+                except StaleWrite:
+                    continue  # the version changed under us: look again
+                marked = True
 
-            marked = {
-                **version_doc,
-                "status": VERSION_DELETED,
-                "deleted_at": version_doc.get("deleted_at") or now_iso(),
-                "deleted_by": version_doc.get("deleted_by") or actor["actor"],
-            }
-            try:
-                self.versions.write_version(marked, v_seq, v_term)
-            except StaleWrite:
-                continue  # the version changed under us; look again
-
+            # Commit on the artifact, conditionally on the state in which the
+            # version was just seen inactive. An unrelated concurrent write
+            # (a title edit, another upload) only means: read again, retry.
             try:
                 self.versions.write_artifact(
                     {**doc, "updated_at": now_iso()}, seq_no, primary_term
                 )
+                break
             except StaleWrite:
-                # The artifact moved on. If it now serves this version, an
-                # activation won: put the version back and refuse.
-                current = self.versions.read_artifact(artifact_id)
-                if current is not None and effective_active_version(current[0]) == number:
-                    self._restore_version_status(artifact_id, number, status, version_doc)
-                    raise ConflictError(
-                        f"Version {number} was activated while it was being deleted."
-                    )
-                # Unrelated change: the mark stands, commit on the new state.
                 continue
-            break
         else:
+            if marked:
+                self._restore_version_status(artifact_id, number, status, original)
             raise ConflictError(
                 f"Artifact {artifact_id} kept changing while version {number} was being deleted; retry."
             )
@@ -1806,10 +1830,15 @@ class Artifact(Entity):
         """
         Remove every file of the artifact and leave purged tombstones. Lists
         again after a pass, to catch a version reserved by an upload that
-        started before the artifact was marked deleted.
+        started before the artifact was marked deleted. Returns how many
+        distinct files were removed (the active one is mirrored on the
+        artifact and counted once).
         """
         artifact_id = str(artifact["id"])
-        removed = self._remove_objects([artifact.get("file_s3_url")])
+        removed_urls = set()
+        if parse_s3_url(artifact.get("file_s3_url")):
+            self._remove_objects([artifact.get("file_s3_url")])
+            removed_urls.add(artifact.get("file_s3_url"))
         if not is_versioned(artifact) and self.versions.get_version(artifact_id, 1) is None:
             # Never migrated: leave a v1 tombstone so its history says so.
             tombstone = legacy_version_one(artifact)
@@ -1830,7 +1859,8 @@ class Artifact(Entity):
                 break
             for version_doc in pending:
                 self._purge_version(artifact_id, int(version_doc["version"]), who)
-                removed += 1 if version_doc.get("file_s3_url") else 0
-        return removed
+                if parse_s3_url(version_doc.get("file_s3_url")):
+                    removed_urls.add(version_doc.get("file_s3_url"))
+        return len(removed_urls)
 
 ARTIFACT = Artifact()

@@ -50,15 +50,35 @@ class ParentStateTests(unittest.TestCase):
         guide = {"status": "active", "visibility": "public", "review_status": "verified"}
         self.assertEqual(av.parent_state("guide", guide), av.PARENT_PUBLISHED)
 
-    def test_verified_or_active_is_live(self):
+    def test_verified_is_live_and_status_active_alone_is_not(self):
         self.assertEqual(
             av.parent_state("guide", {"status": "draft", "review_status": "verified"}),
             av.PARENT_LIVE,
         )
         self.assertEqual(
-            av.parent_state("guide", {"status": "active", "visibility": "internal"}),
+            av.parent_state("textbook", {"status": "draft", "review_status": "verified"}),
             av.PARENT_LIVE,
         )
+        # `status: active` is a schema default, not a review.
+        self.assertEqual(
+            av.parent_state("guide", {"status": "active", "visibility": "internal"}),
+            av.PARENT_DRAFT,
+        )
+        self.assertEqual(
+            av.parent_state("guide", {"status": "active", "visibility": "public"}),
+            av.PARENT_DRAFT,
+        )
+
+    def test_parents_without_a_review_workflow_are_always_draft(self):
+        for parent_type in ("article", "fctable", "rcollection", "organization"):
+            self.assertEqual(
+                av.parent_state(
+                    parent_type,
+                    {"status": "active", "review_status": "verified", "visibility": "public"},
+                ),
+                av.PARENT_DRAFT,
+                parent_type,
+            )
 
     def test_public_active_textbook_is_live_not_published(self):
         # Only guides have the "published cannot be modified" rule.

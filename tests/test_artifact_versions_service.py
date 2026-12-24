@@ -221,7 +221,7 @@ class ActivationTests(Base):
         self.artifact_id = self.upload_v1()["id"]
 
     def test_staged_on_live_parent_and_admin_only_activation(self):
-        cf.set_parent("guides", self.guide, status="active", visibility="internal")
+        cf.set_parent("guides", self.guide, review_status="verified", visibility="internal")
         staged = self.new_version(self.artifact_id)
         self.assertFalse(staged["activated"])
         self.assertEqual(staged["policy"], av.POLICY_STAGED_LIVE)

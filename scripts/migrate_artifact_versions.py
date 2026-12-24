@@ -47,6 +47,7 @@ import json
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
@@ -76,6 +77,10 @@ REQUIRED_ARTIFACT_FIELDS = ("active_version", "latest_version", "sha256", "statu
 PAGE_SIZE = 200
 CHUNK = 1024 * 1024
 WRITE_RETRIES = 3
+# During --apply the heartbeat is checked again this often, so a rollback that
+# starts mid-run stops the run.
+RECHECK_EVERY_ARTIFACTS = 25
+RECHECK_EVERY_SECONDS = 60
 
 
 def _status(exc: Exception) -> Optional[int]:
@@ -154,10 +159,20 @@ class Migration:
         except Exception as e:
             marker = None
             problems.append(f"cannot read the deployment marker: {e}")
+        self.summary["marker"] = marker
         problems.extend(
             deployment_marker.assess(marker, allow_unsettled=self.confirm_no_old_pods)
         )
         return problems
+
+    def still_serving(self) -> List[str]:
+        """Mid-run re-check: the new code must still be heartbeating (the
+        settle period was checked before the run started)."""
+        try:
+            marker = deployment_marker.read_marker(self.es)
+        except Exception as e:
+            return [f"cannot read the deployment marker: {e}"]
+        return deployment_marker.assess(marker, allow_unsettled=True)
 
     # ------------------------------------------------------------------ #
     # Reading
@@ -469,7 +484,18 @@ class Migration:
                     "Deploy it first, then run the migration."
                 )
                 return self.summary
+        last_check = time.monotonic()
         for artifact_id in self.iter_artifact_ids():
+            if self.apply and (
+                self.summary["scanned"] % RECHECK_EVERY_ARTIFACTS == 0
+                or time.monotonic() - last_check > RECHECK_EVERY_SECONDS
+            ) and self.summary["scanned"]:
+                last_check = time.monotonic()
+                problems = self.still_serving()
+                if problems:
+                    self.summary["aborted"] = problems
+                    self._refresh()
+                    return self.summary
             self.summary["scanned"] += 1
             try:
                 self.migrate_one(artifact_id)
@@ -553,7 +579,7 @@ def main(argv: Optional[List[str]] = None) -> int:  # pragma: no cover - CLI
         print("Dry run: nothing will be written. Pass --apply to migrate.", file=sys.stderr)
     summary = migration.run()
     print(json.dumps(summary, indent=2, default=str))
-    return 1 if summary.get("refused") or summary.get("errors") else 0
+    return 1 if summary.get("refused") or summary.get("aborted") or summary.get("errors") else 0
 
 
 if __name__ == "__main__":  # pragma: no cover

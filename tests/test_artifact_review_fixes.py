@@ -120,6 +120,24 @@ class ServedFileRuleTests(Base):
         fresh = self.up1(textbook, principal=ADMIN, data=PDF2)
         self.assertEqual([a["id"] for a in ARTIFACT.fetch(textbook, viewer=READER)], [fresh["id"]])
 
+    def test_parents_without_review_keep_todays_behaviour_even_when_active(self):
+        # N2: articles, FCTs, collections default to status "active" with no
+        # review behind it; experts keep attaching and removing their files.
+        for index, urn in (("articles", "urn:article:a1"), ("fctables", "urn:fctable:f1")):
+            FAKE_ES.put(index, {"urn": urn, "id": urn, "title": "x", "status": "active",
+                                "review_status": "verified", "visibility": "public"})
+            artifact = self.up1(urn, principal=EXPERT)
+            other = self.up1(urn, principal=EXPERT, data=PDF2, name="b.pdf")
+            self.newv(artifact["id"], activate=False)
+            ARTIFACT.activate_version(artifact["id"], 2, EXPERT)
+            ARTIFACT.delete_entity(other["id"], actor=EXPERT)
+
+    def test_an_active_but_unreviewed_guide_is_still_a_draft(self):
+        guide = cf.seed_guide(status="active", visibility="internal", review_status="unreviewed")
+        artifact = self.up1(guide, principal=EXPERT)
+        self.assertTrue(self.newv(artifact["id"])["activated"])
+        ARTIFACT.delete_entity(artifact["id"], actor=EXPERT)
+
     def test_draft_parents_keep_todays_behaviour(self):
         guide = cf.seed_guide()
         artifact = self.up1(guide, principal=EXPERT)
@@ -602,6 +620,140 @@ class HttpFixTests(unittest.TestCase):
         )
         self.assertEqual(response.content, b"%PDF small")
         self.assertEqual(FAKE_MINIO.released, 1)
+
+
+
+# --------------------------------------------------------------------------- #
+# Re-review: N1-N5 and the purge count
+# --------------------------------------------------------------------------- #
+
+
+class ReReviewEntityTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.guide = cf.seed_guide()
+        self.artifact_id = self.up1(self.guide)["id"]
+
+    def _with_unrelated_write(self, call):
+        store = ARTIFACT.versions
+        original = store.write_artifact
+        fired = {}
+
+        def racing(doc, seq_no, primary_term):
+            if not fired:
+                fired["x"] = True
+                ARTIFACT.update_metadata(self.artifact_id, {"title": "Renamed"}, EXPERT)
+            return original(doc, seq_no, primary_term)
+
+        with mock.patch.object(store, "write_artifact", racing):
+            return call()
+
+    def test_n3_soft_delete_survives_an_unrelated_concurrent_write(self):
+        self.newv(self.artifact_id, activate=False)
+        result = self._with_unrelated_write(
+            lambda: ARTIFACT.delete_version(self.artifact_id, 2, EXPERT)
+        )
+        self.assertEqual(result["status"], "deleted")
+        self.assertEqual(FAKE_ES.source("artifacts", self.artifact_id)["title"], "Renamed")
+        [event] = [e for e in self.events(self.artifact_id) if e["event"] == "version_deleted"]
+        self.assertEqual(event["before"], {"status": "available"})
+
+    def test_n3_purge_records_the_prior_status(self):
+        self.newv(self.artifact_id, activate=False)
+        self._with_unrelated_write(
+            lambda: ARTIFACT.delete_version(self.artifact_id, 2, ADMIN, purge=True)
+        )
+        [event] = [e for e in self.events(self.artifact_id) if e["event"] == "version_purged"]
+        self.assertEqual(event["before"], {"status": "available"})
+        self.assertEqual(event["after"], {"status": "purged"})
+
+    def test_n4_soft_deleting_a_stuck_looking_upload_keeps_its_file(self):
+        original_put = FAKE_MINIO.put_object
+        fired = {}
+
+        def slow_put(bucket_name, object_name, data, length, content_type=None, **kw):
+            if "/v2" in object_name and not fired:
+                fired["x"] = True
+                version_id = f"{self.artifact_id}:v2"
+                doc = FAKE_ES.source("artifact_versions", version_id)
+                FAKE_ES.write("artifact_versions", version_id, {**doc, "uploaded_at": "2020-01-01T00:00:00"})
+                ARTIFACT.delete_version(self.artifact_id, 2, EXPERT)  # soft
+            return original_put(bucket_name, object_name, data, length, content_type, **kw)
+
+        with mock.patch.object(FAKE_MINIO, "put_object", slow_put):
+            with self.assertRaises(ConflictError):
+                self.newv(self.artifact_id, activate=False)
+        v2 = FAKE_ES.source("artifact_versions", f"{self.artifact_id}:v2")
+        self.assertEqual(v2["status"], "deleted")
+        self.assertEqual(FAKE_MINIO.data(v2["file_s3_url"]), PDF2)  # only purge removes files
+        self.assertEqual(FAKE_ES.source("artifacts", self.artifact_id)["active_version"], 1)
+
+    def test_purge_counts_each_file_once(self):
+        self.newv(self.artifact_id)  # v2 active, mirrored on the artifact
+        result = ARTIFACT.delete_entity(self.artifact_id, actor=ADMIN, purge=True)
+        self.assertEqual(result["objects_removed"], 2)
+        self.assertEqual(FAKE_MINIO.objects, {})
+
+
+class ReReviewMigrationTests(MigrationGuardTests):
+    def test_n5_apply_stops_when_the_heartbeat_goes_stale_mid_run(self):
+        self.beat(timedelta(hours=1))
+        original = migration.Migration.migrate_one
+        calls = {"n": 0}
+        outer = self
+
+        def migrate_then_roll_back(self_, artifact_id):
+            original(self_, artifact_id)
+            calls["n"] += 1
+            if calls["n"] == 1:  # a rollback starts after the first artifact
+                outer.beat(timedelta(hours=1), beat_ago=timedelta(minutes=10))
+
+        with mock.patch.object(migration, "RECHECK_EVERY_ARTIFACTS", 1), \
+                mock.patch.object(migration.Migration, "migrate_one", migrate_then_roll_back):
+            summary = self.run_migration(apply=True)
+        self.assertTrue(summary.get("aborted"))
+        self.assertEqual(summary["migrated"], 1)
+
+    def test_n5_marker_names_the_image_and_the_summary_shows_it(self):
+        with mock.patch.dict("os.environ", {"CATALOG_IMAGE": "wisefood/data-catalog:2026.12.24"}):
+            deployment_marker.beat(FAKE_ES.client, now=deployment_marker.utcnow() - timedelta(hours=1))
+        marker = FAKE_ES.source("catalog_markers", "artifact-versioning")
+        self.assertEqual(marker["image"], "wisefood/data-catalog:2026.12.24")
+        summary = self.run_migration(apply=False)
+        self.assertEqual(summary["marker"]["image"], "wisefood/data-catalog:2026.12.24")
+
+
+class ReReviewBodyLimitTests(HttpFixTests):
+    def test_n1_upload_cap_only_on_the_two_multipart_routes(self):
+        from body_limit import BodySizeLimitMiddleware as B
+
+        self.assertTrue(B.is_upload("POST", "/api/v1/artifacts/upload"))
+        self.assertTrue(B.is_upload("POST", "/dc/api/v1/artifacts/abc/versions"))
+        for method, path in (
+            ("POST", "/api/v1/artifacts"),
+            ("POST", "/api/v1/artifacts/abc/versions/2/activate"),
+            ("GET", "/api/v1/artifacts/abc/versions"),
+            ("PATCH", "/api/v1/artifacts/upload"),
+        ):
+            self.assertFalse(B.is_upload(method, path), (method, path))
+
+        big_json = b'{"parent_urn": "' + b"a" * 5000 + b'"}'
+        for path in ("/api/v1/artifacts", "/api/v1/artifacts/x/versions/1/activate"):
+            response = self.client.post(
+                path,
+                headers={"Authorization": "Bearer admin", "Content-Type": "application/json"},
+                content=big_json,
+            )
+            self.assertEqual(response.status_code, 413, path)
+
+    def test_n1_upload_routes_need_a_bearer_header_before_the_body_is_read(self):
+        response = self.client.post(
+            "/api/v1/artifacts/upload",
+            data={"parent_urn": self.guide},
+            files={"file": ("g.pdf", b"%PDF", "application/pdf")},
+        )
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["error"]["code"], "auth/unauthenticated")
 
 
 if __name__ == "__main__":

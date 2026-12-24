@@ -382,6 +382,9 @@ def catalog_marker_index(dim: int) -> Dict[str, Any]:
                 "started_at": _DATE,
                 "heartbeat_at": _DATE,
                 "hostname": {"type": "keyword"},
+                # The image the pod runs (CATALOG_IMAGE), to compare with
+                # `kubectl get deploy` before migrating.
+                "image": {"type": "keyword"},
             },
         },
     }

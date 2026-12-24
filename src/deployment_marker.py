@@ -8,7 +8,7 @@ the moment the first new pod starts. So every new pod keeps one marker
 document fresh:
 
     catalog_markers/artifact-versioning
-      {schema_version, started_at, heartbeat_at, hostname}
+      {schema_version, started_at, heartbeat_at, hostname, image}
 
 - `heartbeat_at` is refreshed every HEARTBEAT_SECONDS. Stale (older than
   STALE_SECONDS) means no new pod is running: rolled back, or never deployed.
@@ -18,11 +18,20 @@ document fresh:
 
 `assess()` turns a marker into the reasons to refuse; it is pure, so the
 migration script can use it without importing the application.
+
+What it cannot see: any process running this code against the same ES (a
+local run over a port-forward, a second deployment) keeps the heartbeat fresh,
+the heartbeat stays fresh for up to STALE_SECONDS after a rollback, and the
+settle period only covers a rolling update when new pods serve as soon as they
+start (no readiness gating). So the runbook prefers an explicit
+`--confirm-no-old-pods` after `kubectl get pods` shows only the new image —
+compare it with `image` (CATALOG_IMAGE, when the deployment sets it).
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import socket
 import threading
 from datetime import datetime, timezone
@@ -72,7 +81,10 @@ def read_marker(es) -> Optional[Dict[str, Any]]:
 
 
 def next_marker(
-    current: Optional[Mapping[str, Any]], now: datetime, hostname: str
+    current: Optional[Mapping[str, Any]],
+    now: datetime,
+    hostname: str,
+    image: Optional[str] = None,
 ) -> Dict[str, Any]:
     """The marker after one heartbeat of this pod."""
     started = _parse((current or {}).get("started_at"))
@@ -85,11 +97,17 @@ def next_marker(
         "started_at": started.isoformat(),
         "heartbeat_at": now.isoformat(),
         "hostname": hostname,
+        "image": image,
     }
 
 
 def beat(es, *, now: Optional[datetime] = None, hostname: Optional[str] = None) -> Dict[str, Any]:
-    marker = next_marker(read_marker(es), now or utcnow(), hostname or socket.gethostname())
+    marker = next_marker(
+        read_marker(es),
+        now or utcnow(),
+        hostname or socket.gethostname(),
+        os.getenv("CATALOG_IMAGE") or None,
+    )
     es.index(index=MARKER_INDEX, id=MARKER_ID, document=marker, refresh=True)
     return marker
 

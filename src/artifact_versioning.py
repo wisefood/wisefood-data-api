@@ -318,26 +318,36 @@ def is_admin(principal: Mapping[str, Any] | None) -> bool:
 # ---------------------------------------------------------------------------
 
 
+# Parents whose file is checked by an editorial review. Other parents
+# (articles, food composition tables, collections, organizations) have a
+# `status` that defaults to "active" with no review behind it, so attaching and
+# removing their files stays open to curators.
+REVIEWED_PARENT_TYPES = frozenset({"guide", "textbook"})
+
+
 def parent_state(parent_type: Optional[str], parent: Mapping[str, Any] | None) -> str:
     """
-    How far the parent is from draft, which decides who may change its file.
+    How far a parent is through editorial review, which decides who may change
+    the file it serves. Keyed on review state, never on `status` alone:
+    `status: active` is a schema default that says nothing about review.
 
-    - published: a guide that is active and public. Guides already refuse every
-      modification in that state ("unpublish first"); changing the file it
-      serves is a modification.
-    - live: reviewed (`review_status=verified`) or in service (`status=active`).
-      Its file was what review looked at, and what FoodChat, FoodScholar and
-      readers use.
-    - draft: anything else, including parents without editorial state.
+    - published: a verified guide that is active and public — the catalog's
+      published guide, which refuses every modification ("unpublish first").
+    - live: a verified guide or textbook. Review looked at its file; FoodChat,
+      FoodScholar and readers rely on it.
+    - draft: anything else, and every parent type without a review workflow.
     """
-    if not parent:
+    if not parent or parent_type not in REVIEWED_PARENT_TYPES:
         return PARENT_DRAFT
-    status = parent.get("status")
-    if parent_type == "guide" and status == "active" and parent.get("visibility") == "public":
+    if parent.get("review_status") != "verified":
+        return PARENT_DRAFT
+    if (
+        parent_type == "guide"
+        and parent.get("status") == "active"
+        and parent.get("visibility") == "public"
+    ):
         return PARENT_PUBLISHED
-    if parent.get("review_status") == "verified" or status == "active":
-        return PARENT_LIVE
-    return PARENT_DRAFT
+    return PARENT_LIVE
 
 
 class ActivationRefused(Exception):

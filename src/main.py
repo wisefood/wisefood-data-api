@@ -133,6 +133,12 @@ api = FastAPI(
     lifespan=lifespan,
 )
 
+# Cap request bodies before FastAPI reads them (see body_limit.py). Added
+# before CORS, so CORS wraps it and a 413 still carries CORS headers.
+from body_limit import BodySizeLimitMiddleware  # noqa: E402
+
+api.add_middleware(BodySizeLimitMiddleware)
+
 api.add_middleware(
     CORSMiddleware,
     allow_origins=origins,            # list of allowed origins (or ["*"] for any origin)
@@ -153,11 +159,6 @@ api.add_middleware(
 # Adopt the caller's X-Request-Id (or mint one). Added last, so it sits
 # outermost and the id exists before any other layer can log.
 api.add_middleware(obs_context.RequestContextMiddleware)
-
-# Cap request bodies before FastAPI reads them (see body_limit.py).
-from body_limit import BodySizeLimitMiddleware  # noqa: E402
-
-api.add_middleware(BodySizeLimitMiddleware)
 
 # Initiliaze exception handlers
 install_error_handler(api)
