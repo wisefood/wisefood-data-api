@@ -1,6 +1,6 @@
 # Artifact versioning in the data catalog
 
-Status: designed and implemented on `feat/artifact-versioning` (not deployed).
+Status: designed and implemented on `feat/artifact-versioning` (not merged, not deployed).
 Audit base: `origin/main` at `ebb07dc`.
 
 An *artifact* is a file attached to a catalog entity (a guide's PDF, a
@@ -225,8 +225,9 @@ service, `entities/guides.py:45-48,87-90`).
   in total.
 * Artifact-document writes (upload, activation, patch, delete) use **optimistic
   concurrency** (`if_seq_no`/`if_primary_term`): a concurrent writer gets a 409
-  ("changed while you were editing; retry") instead of a silent lost update;
-  uploads retry internally.
+  ("changed while you were editing; retry") instead of a silent lost update.
+  Uploads, metadata patches and deletes re-read and retry; an activation
+  surfaces the 409, because the caller chose it from a state they saw.
 
 ### 2.5 Derived data
 
@@ -272,14 +273,14 @@ All under `/api/v1/artifacts`. Responses use the usual `{help, success, result}`
 | `GET /{id}/download[?version=n]` | any (visibility; non-active versions admin/expert) | active by default; version headers |
 | `GET /{id}/presign[?version=n]` | same | adds `version`, `sha256` |
 | `POST /upload` | admin, expert | unchanged for a new artifact (v1 active); **optional form field `artifact_id`** uploads a new version of that artifact instead (plus optional `change_note`, `activate`), returning the artifact |
-| `POST /{id}/versions` | admin, expert | multipart: `file`, `change_note?`, `source?` (`upload`/`import`), `source_url?`, `derived_from_version?`, `derived_from_source?`, `activate?` → `{artifact, version, activated, policy, derived}` |
+| `POST /{id}/versions` | admin, expert | multipart: `file`, `change_note?`, `source?` (`upload`/`import`), `source_url?`, `derived_from_version?`, `derived_from_source?`, `activate?` → `{artifact, version, activated, policy, parent_state, derived}` |
 | `GET /{id}/versions` | admin, expert | all versions (incl. deleted/purged tombstones), `is_active` flag |
 | `GET /{id}/versions/{n}` | admin, expert | one version |
 | `POST /{id}/versions/{n}/activate` | admin, expert (+ parent rules) | body `{note?}` → `{artifact, changed, previous_version, derived}` |
 | `DELETE /{id}/versions/{n}[?purge=true]` | admin, expert; purge admin | soft delete / purge a non-active version |
 | `GET /{id}/history?limit&offset` | admin, expert | newest first; works for deleted artifacts |
-| `GET /{id}/derived` | admin, expert | passages by version / stale, guideline refs by version |
-| `PATCH /{id}` | admin, expert | **now implemented**: `title`, `description`, `language`, `file_type` (optional); records `metadata_updated` with before/after; returns the artifact |
+| `GET /{id}/derived` | admin, expert | passages cut from the active vs other versions; guideline refs by version and the guidelines citing another version |
+| `PATCH /{id}` | admin, expert | **now implemented**: `title`, `description`, `language`; `file_type` is accepted (the console always sends it) but only changes artifacts without a stored file — otherwise it follows the file and changes by uploading a version. Records `metadata_updated` with before/after; returns the artifact; refused on a published guide |
 | `DELETE /{id}[?purge=true]` | admin, expert; purge admin | soft delete / purge |
 
 Backward compatibility: existing routes keep their paths, parameters and
@@ -352,8 +353,10 @@ the same env vars as the service, does not import the app):
 ### 3.2 Concurrency
 
 Version numbers: reserve-then-write (§2.1). Artifact document: conditional
-writes; uploads retry up to five times, activation/patch/delete surface 409.
-Events are independent documents, so they never conflict.
+writes; uploads, patches and deletes re-read and retry up to five times,
+activation surfaces 409. Events are independent documents, so they never
+conflict; a failed event append is logged, not raised (the change it describes
+has already happened).
 
 ### 3.3 Schema compatibility
 
@@ -415,5 +418,72 @@ mappings before it is written. See §2.8 for the old-pod hazard.
 
 ## 5. What was implemented and tested
 
-Filled in at the end of the implementation; see the commit history of
-`feat/artifact-versioning`.
+### 5.1 Files
+
+| File | What |
+| --- | --- |
+| `src/artifact_versioning.py` (new) | rules and document shapes, no backend imports |
+| `src/entities/artifact_versions.py` (new) | ES persistence: versions, events, conditional artifact writes, passage staleness, guideline-ref summary |
+| `src/entities/artifacts.py` | versioned upload, `upload_version`, `activate_version`, `delete_version`, `history`, `derived_status`, `update_metadata`, soft delete/purge, versioned download/presign, legacy adoption |
+| `src/routers/artifacts.py` | the routes of §2.6; RFC 6266 download names; principal from the verified token |
+| `src/es_schema.py`, `src/backend/elastic.py` | new indices and fields; recursive mapping sync (`missing_mapping_properties`) |
+| `src/schemas/schemas.py` | optional versioning fields; `ArtifactVersionSchema`, `ArtifactEventSchema`, `ArtifactActivationSchema`; `artifact_version` on passages and source refs |
+| `src/entities/textbook_passages.py` | passages pinned to a version; staleness on write; replace now also returns `deleted_count` (the console already printed it) |
+| `src/entities/guidelines.py` | source refs pinned on create/import/patch, stored refs keep their version |
+| `src/entities/guides.py`, `src/entities/textbooks.py` | cascade deletes record a reason |
+| `src/main.py` | CORS: `PATCH` allowed; version headers exposed |
+| `scripts/migrate_artifact_versions.py` (new), `Dockerfile` | the migration; `scripts/` shipped in the image |
+| `tests/catalog_fakes.py` (new) | in-memory ES (conditional writes, create conflicts, DSL/fq subset) and MinIO, module stubs |
+| `tests/test_artifact_versioning_rules.py`, `test_artifact_versions_service.py`, `test_artifact_versions_api.py`, `test_artifact_migration.py` (new) | 92 tests |
+
+### 5.2 Tests
+
+`python -m pytest -q` → 183 passed, 2 failed. The two failures are
+`tests/test_embedding_worker_resilience.py` and fail identically on
+`origin/main` (`ebb07dc`) in this environment: importing
+`sentence_transformers` raises `TypeError: 'NoneType' object is not
+subscriptable` from `importlib_metadata` — an environment issue, not related.
+
+Covered: v1/v2 get distinct objects with correct provenance and v1 is never
+overwritten; numbers are never reused (purged, failed, concurrently reserved);
+download defaults to the active version and `?version=` is curator-only (404
+for readers, also for presign, also when the parent is hidden); activation is
+admin-only on reviewed/active parents, refused on published guides, recorded
+with before/after, a no-op when already active, and a refused activation
+records nothing; explicit `activate=true` is checked before anything is
+stored; a concurrent artifact write raises instead of being lost; metadata
+patch records before/after and creates no version; the active version cannot
+be deleted; soft delete keeps files and history; purge is admin-only and
+removes files; legacy artifacts read fine, show a synthesized v1 without
+writes, and are adopted on their first new version; passages go stale on
+activation and back on rollback, re-extraction clears it, an extractor can pin
+a staged version, an unknown version leaves existing passages intact; the
+textbook one-file rule ignores deleted artifacts; guideline refs are pinned
+and carried refs keep their version; activation reports guidelines citing
+another version; HTTP role gates, status codes, headers (incl. a Greek file
+name) and the old response shapes; the migration's dry run writes nothing,
+apply backfills v1 with the existing key and computed checksum, a second run
+changes nothing, it refuses to write before deploy, reports missing objects
+and size mismatches, honours filters, loses a race to a live write without
+clobbering it, and fills checksums of adopted versions.
+
+### 5.3 Operational steps
+
+1. Build and deploy the image the usual way (it now contains `scripts/`).
+   Prefer a moment without console edits; with one replica the old/new
+   overlap is short (§2.8). Startup creates `artifact_versions` and
+   `artifact_events` and adds the new fields; check the log line
+   "Added N mapping field(s) to existing index …" for `artifacts`,
+   `textbook_passages` and `guidelines`.
+2. Dry run in the pod:
+   `kubectl exec deploy/data-catalog -- python /app/scripts/migrate_artifact_versions.py --dry-run`
+   (add `--context`/`-n` for the cluster). Read `would_migrate`,
+   `object_missing`, `size_mismatch`, `preflight_problems`.
+3. Apply: same with `--apply`. Re-running is harmless. The exit code is 1 if it
+   refused or hit errors; the JSON summary lists them.
+4. Spot-check one guide and one textbook in the console (artifacts still
+   download) and `GET /api/v1/artifacts/{id}/versions` for a migrated id.
+
+Rollback: the old image cannot read artifact/passage/guideline documents that
+carry the new fields (its schemas forbid extra fields). Before rolling back
+after writes, remove those fields or ship an old image with `extra="ignore"`.

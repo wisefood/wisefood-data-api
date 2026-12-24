@@ -120,7 +120,7 @@ Each entity type maps to a dedicated Elasticsearch index ("collection"), created
 | Recipe collection | `urn:rcollection:` | `rcollections` | ✅ | ✅ | — |
 | Food composition table | `urn:fctable:` | `fctables` | ✅ | ✅ | — |
 | Organization | `urn:organization:` | `organizations` | ✅ | — | — |
-| Artifact | linked via `parent_urn` | `artifacts` | — | n/a (is the file) | — |
+| Artifact | linked via `parent_urn` | `artifacts` (+ `artifact_versions`, `artifact_events`) | — | n/a (is the file) | ✅ files |
 
 > URN prefixes are the canonical forms the system emits (e.g. `urn:guide:` is prepended internally on create). The underlying URN format is a generic pattern, so dependent records are primarily located through their parent link field shown above.
 
@@ -159,6 +159,8 @@ Institutions that publish, maintain, or own resources in the WiseFood catalog.
 #### Artifacts
 
 File-backed dependent resources linked to a parent entity via `parent_urn`: PDF documents, uploaded files stored in MinIO, and provenance documents supporting guides, articles, textbooks, or food composition tables. Guidelines do not own artifacts directly — they point to pages/sections inside artifacts attached to their parent guide.
+
+Artifact files are versioned. Every upload is an immutable, numbered version with its own MinIO object and provenance (sha256, size, content type, original file name, uploader, time, source, change note); the artifact points at one active version, which download/presign serve by default (`?version=n` for another, curators only). Activation follows the parent's review state, metadata edits and every other change are kept in an append-only history, and textbook passages and guideline page references record the version they were cut from. Routes: `/api/v1/artifacts/{id}/versions`, `…/versions/{n}/activate`, `…/history`, `…/derived`. Design, rules and the migration of pre-existing artifacts: [`docs/artifact-versioning.md`](docs/artifact-versioning.md).
 
 ### Relationships at a glance
 
